@@ -1,0 +1,27 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: edge-proxy
+    static_configs:
+      - targets: ['edge-proxy:8080']
+  - job_name: seat-lock
+    static_configs:
+      - targets: ['seat-lock-1:7001', 'seat-lock-2:7002', 'seat-lock-3:7003']
+  - job_name: pricing
+    static_configs:
+      - targets: ['pricing-1:7201', 'pricing-2:7202', 'pricing-3:7203']
+  - job_name: booking
+    static_configs:
+      - targets: ['booking:7300']
+  - job_name: billing
+    static_configs:
+      - targets: ['billing-primary:7400', 'billing-passive:7400']
+  - job_name: chaos-autoscaler
+    static_configs:
+      - targets: ['chaos-autoscaler:7500']
+  - job_name: toxiproxy
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['toxiproxy:8474']

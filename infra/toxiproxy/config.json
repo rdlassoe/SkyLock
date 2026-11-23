@@ -1,0 +1,28 @@
+[
+  { "name": "sl-1-2", "listen": "0.0.0.0:17012", "upstream": "seat-lock-2:7002", "enabled": true },
+  { "name": "sl-1-3", "listen": "0.0.0.0:17013", "upstream": "seat-lock-3:7003", "enabled": true },
+  { "name": "sl-2-1", "listen": "0.0.0.0:17021", "upstream": "seat-lock-1:7001", "enabled": true },
+  { "name": "sl-2-3", "listen": "0.0.0.0:17023", "upstream": "seat-lock-3:7003", "enabled": true },
+  { "name": "sl-3-1", "listen": "0.0.0.0:17031", "upstream": "seat-lock-1:7001", "enabled": true },
+  { "name": "sl-3-2", "listen": "0.0.0.0:17032", "upstream": "seat-lock-2:7002", "enabled": true },
+
+  { "name": "pr-1-2", "listen": "0.0.0.0:17212", "upstream": "pricing-2:7202", "enabled": true },
+  { "name": "pr-1-3", "listen": "0.0.0.0:17213", "upstream": "pricing-3:7203", "enabled": true },
+  { "name": "pr-2-1", "listen": "0.0.0.0:17221", "upstream": "pricing-1:7201", "enabled": true },
+  { "name": "pr-2-3", "listen": "0.0.0.0:17223", "upstream": "pricing-3:7203", "enabled": true },
+  { "name": "pr-3-1", "listen": "0.0.0.0:17231", "upstream": "pricing-1:7201", "enabled": true },
+  { "name": "pr-3-2", "listen": "0.0.0.0:17232", "upstream": "pricing-2:7202", "enabled": true },
+
+  { "name": "bl-1-2", "listen": "0.0.0.0:17412", "upstream": "billing-passive:7400", "enabled": true },
+  { "name": "bl-2-1", "listen": "0.0.0.0:17421", "upstream": "billing-primary:7400", "enabled": true },
+
+  { "name": "edge-sl-1", "listen": "0.0.0.0:18001", "upstream": "seat-lock-1:7001", "enabled": true },
+  { "name": "edge-sl-2", "listen": "0.0.0.0:18002", "upstream": "seat-lock-2:7002", "enabled": true },
+  { "name": "edge-sl-3", "listen": "0.0.0.0:18003", "upstream": "seat-lock-3:7003", "enabled": true },
+
+  { "name": "edge-pr-1", "listen": "0.0.0.0:18201", "upstream": "pricing-1:7201", "enabled": true },
+  { "name": "edge-pr-2", "listen": "0.0.0.0:18202", "upstream": "pricing-2:7202", "enabled": true },
+  { "name": "edge-pr-3", "listen": "0.0.0.0:18203", "upstream": "pricing-3:7203", "enabled": true },
+
+  { "name": "edge-booking", "listen": "0.0.0.0:18300", "upstream": "booking:7300", "enabled": true }
+]

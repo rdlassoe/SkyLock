@@ -1,0 +1,511 @@
+# SkyLock — topología base (F0). Ver docs/adr/0002 y 0007.
+#   cp .env.example .env && docker compose up -d
+# Perfiles adicionales en docker-compose.chaos.yml (observability).
+name: skylock
+
+x-labels: &labels
+  com.skylock.project: "true"
+
+x-node-env: &node-env
+  NODE_ENV: production
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-true}
+  FAULT_INJECTION_ENABLED: ${FAULT_INJECTION_ENABLED:-true}
+  CHAOS_TOKEN: ${CHAOS_TOKEN:?CHAOS_TOKEN es obligatorio (ver .env.example)}
+  ADMIN_TOKEN: ${ADMIN_TOKEN:?ADMIN_TOKEN es obligatorio}
+  BUILD_SHA: ${BUILD_SHA:-dev}
+
+x-healthcheck: &healthcheck
+  # El puerto lo inyecta cada servicio vía PORT; wget viene en busybox (alpine).
+  test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:$${PORT}/health/startup >/dev/null || exit 1"]
+  interval: 5s
+  timeout: 2s
+  retries: 5
+  start_period: 20s
+
+x-replica: &replica
+  restart: "no"            # el self-heal es del chaos-autoscaler (ADR-0002 D4)
+  stop_grace_period: 7s    # graceful shutdown de 5 s + margen
+  healthcheck: *healthcheck
+  init: true
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: ["no-new-privileges:true"]
+  depends_on:
+    postgres: { condition: service_healthy }
+    toxiproxy: { condition: service_healthy }
+
+x-seatlock-build: &seatlock-build
+  context: .
+  dockerfile: packages/seat-lock/Dockerfile
+x-pricing-build: &pricing-build
+  context: .
+  dockerfile: packages/pricing/Dockerfile
+x-billing-build: &billing-build
+  context: .
+  dockerfile: packages/billing/Dockerfile
+
+x-seatlock-env: &seatlock-env
+  <<: *node-env
+  SERVICE_NAME: seat-lock
+  SEATLOCK_NODE_IDS: ${SEATLOCK_NODE_IDS:-1,2,3}
+  HEARTBEAT_INTERVAL_MS: ${HEARTBEAT_INTERVAL_MS:-200}
+  HEARTBEAT_MISSES_BEFORE_ELECTION: ${HEARTBEAT_MISSES_BEFORE_ELECTION:-5}
+  LEADER_LEASE_MS: ${LEADER_LEASE_MS:-900}
+  ELECTION_TIMEOUT_MIN_MS: ${ELECTION_TIMEOUT_MIN_MS:-300}
+  ELECTION_TIMEOUT_MAX_MS: ${ELECTION_TIMEOUT_MAX_MS:-600}
+  BULLY_PREEMPT: ${BULLY_PREEMPT:-true}
+  LOCK_TTL_MS: ${LOCK_TTL_MS:-10000}
+  LOCK_RENEW_INTERVAL_MS: ${LOCK_RENEW_INTERVAL_MS:-3000}
+  LOCK_QUEUE_MAX: ${LOCK_QUEUE_MAX:-500}
+  QUORUM_SIZE: ${QUORUM_SIZE:-2}
+  REPLICATION_MODE: ${REPLICATION_MODE:-sync}
+  REDIRECT_MODE: ${REDIRECT_MODE:-redirect}
+  REPLICATION_TIMEOUT_MS: ${SEATLOCK_REPLICATION_TIMEOUT_MS:-1000}
+  RPC_TIMEOUT_MS: ${SEATLOCK_RPC_TIMEOUT_MS:-400}
+  CLUSTER_URLS: 1=http://seat-lock-1:7001,2=http://seat-lock-2:7002,3=http://seat-lock-3:7003
+  DATA_DIR: /data
+
+x-pricing-env: &pricing-env
+  <<: *node-env
+  SERVICE_NAME: pricing
+  GOSSIP_INTERVAL_MS: ${GOSSIP_INTERVAL_MS:-500}
+  GOSSIP_FANOUT: ${GOSSIP_FANOUT:-2}
+  GOSSIP_JITTER: ${GOSSIP_JITTER:-0.2}
+  DEMAND_WINDOW_MS: ${DEMAND_WINDOW_MS:-60000}
+  SURGE_ALPHA: ${SURGE_ALPHA:-0.5}
+  SURGE_BETA: ${SURGE_BETA:-0.3}
+  SURGE_CAP: ${SURGE_CAP:-2.5}
+  MAX_CLOCK_SKEW_MS: ${MAX_CLOCK_SKEW_MS:-2000}
+  OCCUPANCY_SOURCE_URLS: http://seat-lock-1:7001,http://seat-lock-2:7002,http://seat-lock-3:7003
+
+x-billing-env: &billing-env
+  <<: *node-env
+  SERVICE_NAME: billing
+  PORT: "7400"
+  BILLING_LATENCY_MS: ${BILLING_LATENCY_MS:-50}
+  HOLD_TTL_MS: ${HOLD_TTL_MS:-30000}
+  SYNC_REPLICATION: ${SYNC_REPLICATION:-true}
+  REPLICATION_TIMEOUT_MS: ${REPLICATION_TIMEOUT_MS:-500}
+  DATA_DIR: /data
+
+services:
+  # ───────────────────────────── infraestructura ─────────────────────────────
+  postgres:
+    image: postgres:16.4-alpine
+    container_name: skylock-postgres
+    labels: *labels
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_SUPERUSER:-skylock_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?POSTGRES_SUPERUSER_PASSWORD es obligatorio}
+      POSTGRES_DB: postgres
+      SEATLOCK_DB_PASSWORD: ${SEATLOCK_DB_PASSWORD:?}
+      PRICING_DB_PASSWORD: ${PRICING_DB_PASSWORD:?}
+      BOOKING_DB_PASSWORD: ${BOOKING_DB_PASSWORD:?}
+      BILLING_DB_PASSWORD: ${BILLING_DB_PASSWORD:?}
+    command: ["postgres", "-c", "max_connections=300", "-c", "shared_buffers=256MB"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    ports: ["5432:5432"]
+    networks:
+      skylock-net:
+        aliases: [postgres]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d postgres"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+    deploy:
+      resources:
+        limits: { memory: 768m }
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.9.0
+    container_name: skylock-toxiproxy
+    labels: *labels
+    restart: unless-stopped
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json", "-proxy-metrics", "-runtime-metrics"]
+    volumes:
+      - ./infra/toxiproxy/config.json:/config/toxiproxy.json:ro
+    ports: ["8474:8474"]
+    networks:
+      skylock-net:
+        aliases: [toxiproxy]
+    healthcheck:
+      # La imagen es distroless-like: se comprueba con el propio binario CLI.
+      test: ["CMD", "/toxiproxy-cli", "list"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  # ───────────────────────────── seat-lock (Bully) ─────────────────────────────
+  seat-lock-1:
+    <<: *replica
+    build: *seatlock-build
+    image: skylock/seat-lock:0.1.0
+    container_name: skylock-seatlock-1
+    labels:
+      com.skylock.project: "true"
+      com.skylock.chaos-target: "true"
+      com.skylock.replica-group: seat-lock
+      com.skylock.node-id: "1"
+    environment:
+      <<: *seatlock-env
+      NODE_ID: "1"
+      PORT: "7001"
+      SELF_URL: http://seat-lock-1:7001
+      PEERS: 2=http://toxiproxy:17012,3=http://toxiproxy:17013
+      DATABASE_URL: postgres://svc_seatlock:${SEATLOCK_DB_PASSWORD:?}@postgres:5432/db_seatlock_1
+    volumes: [seatlock-logs:/data]
+    ports: ["7001:7001"]
+    networks:
+      skylock-net:
+        aliases: [seat-lock-1]
+
+  seat-lock-2:
+    <<: *replica
+    build: *seatlock-build
+    image: skylock/seat-lock:0.1.0
+    container_name: skylock-seatlock-2
+    labels:
+      com.skylock.project: "true"
+      com.skylock.chaos-target: "true"
+      com.skylock.replica-group: seat-lock
+      com.skylock.node-id: "2"
+    environment:
+      <<: *seatlock-env
+      NODE_ID: "2"
+      PORT: "7002"
+      SELF_URL: http://seat-lock-2:7002
+      PEERS: 1=http://toxiproxy:17021,3=http://toxiproxy:17023
+      DATABASE_URL: postgres://svc_seatlock:${SEATLOCK_DB_PASSWORD:?}@postgres:5432/db_seatlock_2
+    volumes: [seatlock-logs:/data]
+    ports: ["7002:7002"]
+    networks:
+      skylock-net:
+        aliases: [seat-lock-2]
+
+  seat-lock-3:
+    <<: *replica
+    build: *seatlock-build
+    image: skylock/seat-lock:0.1.0
+    container_name: skylock-seatlock-3
+    labels:
+      com.skylock.project: "true"
+      com.skylock.chaos-target: "true"
+      com.skylock.replica-group: seat-lock
+      com.skylock.node-id: "3"
+    environment:
+      <<: *seatlock-env
+      NODE_ID: "3"
+      PORT: "7003"
+      SELF_URL: http://seat-lock-3:7003
+      PEERS: 1=http://toxiproxy:17031,2=http://toxiproxy:17032
+      DATABASE_URL: postgres://svc_seatlock:${SEATLOCK_DB_PASSWORD:?}@postgres:5432/db_seatlock_3
+    volumes: [seatlock-logs:/data]
+    ports: ["7003:7003"]
+    networks:
+      skylock-net:
+        aliases: [seat-lock-3]
+
+  # ───────────────────────────── pricing (gossip) ─────────────────────────────
+  pricing-1:
+    <<: *replica
+    build: *pricing-build
+    image: skylock/pricing:0.1.0
+    container_name: skylock-pricing-1
+    labels:
+      com.skylock.project: "true"
+      com.skylock.chaos-target: "true"
+      com.skylock.replica-group: pricing
+      com.skylock.node-id: "1"
+    environment:
+      <<: *pricing-env
+      NODE_ID: "1"
+      PORT: "7201"
+      PEERS: 2=http://toxiproxy:17212,3=http://toxiproxy:17213
+      DATABASE_URL: postgres://svc_pricing:${PRICING_DB_PASSWORD:?}@postgres:5432/db_pricing_1
+    ports: ["7201:7201"]
+    networks:
+      skylock-net:
+        aliases: [pricing-1]
+
+  pricing-2:
+    <<: *replica
+    build: *pricing-build
+    image: skylock/pricing:0.1.0
+    container_name: skylock-pricing-2
+    labels:
+      com.skylock.project: "true"
+      com.skylock.chaos-target: "true"
+      com.skylock.replica-group: pricing
+      com.skylock.node-id: "2"
+    environment:
+      <<: *pricing-env
+      NODE_ID: "2"
+      PORT: "7202"
+      PEERS: 1=http://toxiproxy:17221,3=http://toxiproxy:17223
+      DATABASE_URL: postgres://svc_pricing:${PRICING_DB_PASSWORD:?}@postgres:5432/db_pricing_2
+    ports: ["7202:7202"]
+    networks:
+      skylock-net:
+        aliases: [pricing-2]
+
+  pricing-3:
+    <<: *replica
+    build: *pricing-build
+    image: skylock/pricing:0.1.0
+    container_name: skylock-pricing-3
+    labels:
+      com.skylock.project: "true"
+      com.skylock.chaos-target: "true"
+      com.skylock.replica-group: pricing
+      com.skylock.node-id: "3"
+    environment:
+      <<: *pricing-env
+      NODE_ID: "3"
+      PORT: "7203"
+      PEERS: 1=http://toxiproxy:17231,2=http://toxiproxy:17232
+      DATABASE_URL: postgres://svc_pricing:${PRICING_DB_PASSWORD:?}@postgres:5432/db_pricing_3
+    ports: ["7203:7203"]
+    networks:
+      skylock-net:
+        aliases: [pricing-3]
+
+  # ───────────────────────────── billing (activo-pasivo) ─────────────────────────────
+  billing-primary:
+    <<: *replica
+    build: *billing-build
+    image: skylock/billing:0.1.0
+    container_name: skylock-billing-primary
+    labels:
+      com.skylock.project: "true"
+      com.skylock.chaos-target: "true"
+      com.skylock.replica-group: billing
+      com.skylock.node-id: "1"
+    environment:
+      <<: *billing-env
+      NODE_ID: "1"
+      INITIAL_ROLE: PRIMARY
+      PEER_URL: http://toxiproxy:17412
+      DATABASE_URL: postgres://svc_billing:${BILLING_DB_PASSWORD:?}@postgres:5432/db_billing_1
+    volumes: [billing-wal:/data]
+    ports: ["7401:7400"]
+    networks:
+      skylock-net:
+        aliases: [billing-primary]
+      skylock-alias-net:
+        aliases: [billing]     # alias móvil; solo el failover-controller lo mueve (ADR-0006)
+
+  billing-passive:
+    <<: *replica
+    build: *billing-build
+    image: skylock/billing:0.1.0
+    container_name: skylock-billing-passive
+    labels:
+      com.skylock.project: "true"
+      com.skylock.chaos-target: "true"
+      com.skylock.replica-group: billing
+      com.skylock.node-id: "2"
+    environment:
+      <<: *billing-env
+      NODE_ID: "2"
+      INITIAL_ROLE: PASSIVE
+      PEER_URL: http://toxiproxy:17421
+      DATABASE_URL: postgres://svc_billing:${BILLING_DB_PASSWORD:?}@postgres:5432/db_billing_2
+    volumes: [billing-wal:/data]
+    ports: ["7402:7400"]
+    networks:
+      skylock-net:
+        aliases: [billing-passive]
+
+  # ───────────────────────────── booking (2PC) ─────────────────────────────
+  booking:
+    <<: *replica
+    build:
+      context: .
+      dockerfile: packages/booking/Dockerfile
+    image: skylock/booking:0.1.0
+    container_name: skylock-booking
+    labels:
+      com.skylock.project: "true"
+      com.skylock.chaos-target: "true"
+      com.skylock.replica-group: booking
+    environment:
+      <<: *node-env
+      SERVICE_NAME: booking
+      NODE_ID: "1"
+      PORT: "7300"
+      DATABASE_URL: postgres://svc_booking:${BOOKING_DB_PASSWORD:?}@postgres:5432/db_booking
+      SEATLOCK_URLS: http://seat-lock-1:7001,http://seat-lock-2:7002,http://seat-lock-3:7003
+      PHASE_LOG_ASYNC_COMMIT: ${PHASE_LOG_ASYNC_COMMIT:-false}
+      PRICING_URLS: http://pricing-1:7201,http://pricing-2:7202,http://pricing-3:7203
+      BILLING_URL: http://billing:7400
+      PREPARE_TIMEOUT_MS: ${PREPARE_TIMEOUT_MS:-1500}
+      COMMIT_TIMEOUT_MS: ${COMMIT_TIMEOUT_MS:-1000}
+      RESERVATION_DEADLINE_MS: ${RESERVATION_DEADLINE_MS:-4000}
+      RECOVERY_INTERVAL_MS: ${RECOVERY_INTERVAL_MS:-2000}
+      LOCK_TTL_MS: ${LOCK_TTL_MS:-10000}
+      LOCK_RENEW_INTERVAL_MS: ${LOCK_RENEW_INTERVAL_MS:-3000}
+      QUORUM_MODE: ${QUORUM_MODE:-all}
+    ports: ["7300:7300"]
+    networks:
+      skylock-net:
+        aliases: [booking]
+      skylock-alias-net: {}
+
+  # ───────────────────────────── edge-proxy ─────────────────────────────
+  edge-proxy:
+    build:
+      context: .
+      dockerfile: packages/edge-proxy/Dockerfile
+    image: skylock/edge-proxy:0.1.0
+    container_name: skylock-edge
+    labels:
+      com.skylock.project: "true"
+      com.skylock.chaos-target: "true"
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck: *healthcheck
+    environment:
+      <<: *node-env
+      SERVICE_NAME: edge-proxy
+      NODE_ID: "1"
+      PORT: "8080"
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET es obligatorio}
+      LB_STRATEGY: ${LB_STRATEGY:-p2c}
+      UPSTREAM_BOOKING: http://toxiproxy:18300
+      UPSTREAM_SEATLOCK: 1=http://toxiproxy:18001,2=http://toxiproxy:18002,3=http://toxiproxy:18003
+      UPSTREAM_PRICING: 1=http://toxiproxy:18201,2=http://toxiproxy:18202,3=http://toxiproxy:18203
+      UPSTREAM_BILLING: http://billing:7400
+      UPSTREAM_BILLING_NODES: 1=http://billing-primary:7400,2=http://billing-passive:7400
+      UPSTREAM_CHAOS: http://chaos-autoscaler:7500
+      DEMO_TOKENS_ENABLED: ${DEMO_TOKENS_ENABLED:-true}
+      STREAM_SOURCES: "http://seat-lock-1:7001,http://seat-lock-2:7002,http://seat-lock-3:7003,http://pricing-1:7201,http://pricing-2:7202,http://pricing-3:7203,http://booking:7300,http://billing-primary:7400,http://billing-passive:7400,http://chaos-autoscaler:7500"
+      RETRY_BASE_MS: ${RETRY_BASE_MS:-100}
+      RETRY_CAP_MS: ${RETRY_CAP_MS:-2000}
+      RETRY_MAX_ATTEMPTS: ${RETRY_MAX_ATTEMPTS:-3}
+      RETRY_BUDGET_RATIO: ${RETRY_BUDGET_RATIO:-0.5}
+      CB_FAILURE_THRESHOLD: ${CB_FAILURE_THRESHOLD:-5}
+      CB_WINDOW_MS: ${CB_WINDOW_MS:-10000}
+      CB_HALF_OPEN_PROBES: ${CB_HALF_OPEN_PROBES:-1}
+      CB_FAILURE_RATE: ${CB_FAILURE_RATE:-0.7}
+      CB_OPEN_MS: ${CB_OPEN_MS:-2500}
+      CB_MINIMUM_REQUESTS: ${CB_MINIMUM_REQUESTS:-50}
+      RATE_LIMIT_IP_RPS: ${RATE_LIMIT_IP_RPS:-1000}
+      RATE_LIMIT_IP_BURST: ${RATE_LIMIT_IP_BURST:-2000}
+      OUTLIER_CONSECUTIVE_FAILURES: ${OUTLIER_CONSECUTIVE_FAILURES:-3}
+      OUTLIER_BASE_EJECTION_MS: ${OUTLIER_BASE_EJECTION_MS:-30000}
+      OUTLIER_MAX_EJECTION_MS: ${OUTLIER_MAX_EJECTION_MS:-300000}
+      HEALTH_CHECK_INTERVAL_MS: ${HEALTH_CHECK_INTERVAL_MS:-2000}
+      DEADLINE_RESERVATION_MS: ${RESERVATION_DEADLINE_MS:-4000}
+      DEADLINE_READ_MS: ${DEADLINE_READ_MS:-800}
+      RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-20}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-40}
+    ports: ["8080:8080"]
+    networks:
+      skylock-net:
+        aliases: [edge-proxy]
+      skylock-alias-net: {}
+    depends_on:
+      toxiproxy: { condition: service_healthy }
+      booking: { condition: service_healthy }
+
+  # ───────────────────────────── chaos-autoscaler ─────────────────────────────
+  chaos-autoscaler:
+    build:
+      context: .
+      dockerfile: packages/chaos-autoscaler/Dockerfile
+    image: skylock/chaos-autoscaler:0.1.0
+    container_name: skylock-chaos
+    labels: *labels            # sin chaos-target: no puede atacarse a sí mismo
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    # Necesita el GID del grupo docker del host para leer el socket (ver runbook).
+    group_add: ["${DOCKER_GID:-0}"]
+    healthcheck: *healthcheck
+    environment:
+      <<: *node-env
+      SERVICE_NAME: chaos-autoscaler
+      NODE_ID: "1"
+      PORT: "7500"
+      DOCKER_SOCKET: /var/run/docker.sock
+      COMPOSE_PROJECT: skylock
+      PROJECT_LABEL: ${PROJECT_LABEL:-com.skylock.project=true}
+      TARGET_LABEL: com.skylock.chaos-target=true
+      DATA_NETWORK: skylock-net
+      ALIAS_NETWORK: skylock-alias-net
+      TOXIPROXY_URL: http://toxiproxy:8474
+      JWT_SECRET: ${JWT_SECRET:?}
+      HEAL_INTERVAL_MS: ${HEAL_INTERVAL_MS:-3000}
+      HEAL_GRACE_MS: ${HEAL_GRACE_MS:-15000}
+      FAILOVER_FAILURES: ${FAILOVER_FAILURES:-3}
+      FAILOVER_CHECK_INTERVAL_MS: ${FAILOVER_CHECK_INTERVAL_MS:-500}
+      SEATLOCK_URLS: http://seat-lock-1:7001,http://seat-lock-2:7002,http://seat-lock-3:7003
+      PRICING_URLS: http://pricing-1:7201,http://pricing-2:7202,http://pricing-3:7203
+      BILLING_NODES: 1=http://billing-primary:7400,2=http://billing-passive:7400
+      BOOKING_URL: http://booking:7300
+      EDGE_URL: http://edge-proxy:8080
+      ARTIFACTS_DIR: /artifacts
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./artifacts:/artifacts
+    ports: ["7500:7500"]
+    networks:
+      skylock-net:
+        aliases: [chaos-autoscaler]
+      skylock-alias-net: {}
+    depends_on:
+      toxiproxy: { condition: service_healthy }
+
+  # ───────────────────────────── frontend ─────────────────────────────
+  frontend:
+    build:
+      context: .
+      dockerfile: apps/frontend/Dockerfile
+    image: skylock/frontend:0.1.0
+    container_name: skylock-frontend
+    labels: *labels
+    restart: unless-stopped
+    ports: ["3000:3000"]
+    networks:
+      skylock-net:
+        aliases: [frontend]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/healthz >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
+    depends_on:
+      edge-proxy: { condition: service_healthy }
+
+networks:
+  skylock-net:
+    name: skylock-net
+    driver: bridge
+    labels: *labels
+  skylock-alias-net:
+    name: skylock-alias-net
+    driver: bridge
+    internal: true            # sin salida a Internet; solo enrutamiento de alias
+    labels: *labels
+
+volumes:
+  pgdata:
+    name: skylock-pgdata
+    labels: *labels
+  seatlock-logs:
+    name: skylock-seatlock-logs
+    labels: *labels
+  billing-wal:
+    name: skylock-billing-wal
+    labels: *labels

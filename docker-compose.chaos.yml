@@ -1,0 +1,78 @@
+# Perfiles opcionales. Uso:
+#   docker compose -f docker-compose.yml -f docker-compose.chaos.yml --profile observability up -d
+#   docker compose -f docker-compose.yml -f docker-compose.chaos.yml --profile chaos up -d
+name: skylock
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: skylock-prometheus
+    profiles: [observability]
+    labels:
+      com.skylock.project: "true"
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+      - --web.enable-lifecycle
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]
+    networks: [skylock-net]
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: skylock-grafana
+    profiles: [observability]
+    labels:
+      com.skylock.project: "true"
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD es obligatorio con el perfil observability}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports: ["3001:3000"]
+    networks: [skylock-net]
+    depends_on: [prometheus]
+
+  # Endurecimiento opcional del socket Docker (ADR-0007 §4): el chaos-autoscaler
+  # apunta a tcp://docker-socket-proxy:2375 en lugar de montar el socket.
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    container_name: skylock-docker-socket-proxy
+    profiles: [chaos]
+    labels:
+      com.skylock.project: "true"
+    restart: unless-stopped
+    environment:
+      CONTAINERS: 1
+      NETWORKS: 1
+      POST: 1
+      ALLOW_START: 1
+      ALLOW_STOP: 1
+      ALLOW_RESTARTS: 1
+      IMAGES: 0
+      VOLUMES: 0
+      EXEC: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [skylock-net]
+
+  # Generador de carga (k6) — se ejecuta bajo demanda:
+  #   docker compose -f docker-compose.yml -f docker-compose.chaos.yml run --rm k6 run /scripts/reservations.js
+  k6:
+    image: grafana/k6:0.54.0
+    profiles: [chaos]
+    labels:
+      com.skylock.project: "true"
+    environment:
+      EDGE_URL: http://edge-proxy:8080
+      JWT_SECRET: ${JWT_SECRET:?}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?}
+    volumes:
+      - ./tests/load/k6:/scripts:ro
+      - ./artifacts/load:/artifacts
+    networks: [skylock-net]
+# Las redes se heredan de docker-compose.yml (este archivo siempre se usa como override).
