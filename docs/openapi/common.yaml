@@ -1,0 +1,358 @@
+openapi: 3.1.0
+info:
+  title: SkyLock — contratos transversales (§5)
+  version: 0.1.0
+  description: |
+    Componentes compartidos por los 6 servicios: headers de correlación, idempotencia,
+    deadline, problem+json (RFC 9457), salud, métricas, meta, fault injection y stream SSE.
+    Los demás contratos referencian este archivo con `./common.yaml#/components/...`.
+paths:
+  /health/live:
+    get:
+      tags: [ops]
+      operationId: healthLive
+      security: []
+      summary: Proceso vivo. Nunca consulta dependencias.
+      responses:
+        '200': { $ref: '#/components/responses/Health' }
+  /health/ready:
+    get:
+      tags: [ops]
+      operationId: healthReady
+      security: []
+      summary: Dependencias críticas disponibles (quórum, primario, BD).
+      responses:
+        '200': { $ref: '#/components/responses/Health' }
+        '503': { $ref: '#/components/responses/Health' }
+  /health/startup:
+    get:
+      tags: [ops]
+      operationId: healthStartup
+      security: []
+      summary: Arranque completado (config validada, migraciones, listener). Usado por HEALTHCHECK.
+      responses:
+        '200': { $ref: '#/components/responses/Health' }
+        '503': { $ref: '#/components/responses/Health' }
+  /metrics:
+    get:
+      tags: [ops]
+      operationId: metrics
+      security: []
+      summary: Exposición Prometheus.
+      responses:
+        '200':
+          description: Texto en formato de exposición Prometheus 0.0.4.
+          content:
+            text/plain:
+              schema: { type: string }
+  /v1/meta:
+    get:
+      tags: [ops]
+      operationId: meta
+      security: []
+      summary: Metadatos del nodo (rol, líder, versión).
+      responses:
+        '200':
+          description: Metadatos del nodo.
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Meta' }
+  /internal/stream:
+    get:
+      tags: [internal]
+      operationId: internalStream
+      security: []
+      summary: Eventos de dominio del nodo (SSE). Consumido por el agregador del edge.
+      responses:
+        '200': { $ref: '#/components/responses/EventStream' }
+  /internal/faults:
+    post:
+      tags: [internal]
+      operationId: injectFault
+      summary: Inyecta un fallo temporal (solo si FAULT_INJECTION_ENABLED=true). ADR-0007 §3.
+      security: [{ chaosToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FaultSpec' }
+      responses:
+        '201':
+          description: Fallo activo.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActiveFault' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+    delete:
+      tags: [internal]
+      operationId: clearFaults
+      summary: Elimina todos los fallos inyectados.
+      security: [{ chaosToken: [] }]
+      responses:
+        '204': { description: Todos los fallos eliminados. }
+        '401': { $ref: '#/components/responses/Problem' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT HS256 con claim `sub` = userId. Validado solo en edge-proxy.
+    chaosToken:
+      type: apiKey
+      in: header
+      name: X-Chaos-Token
+    adminToken:
+      type: apiKey
+      in: header
+      name: X-Admin-Token
+  parameters:
+    X-Request-Id:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: UUID v7. El edge lo genera si falta; se propaga a todos los saltos.
+      schema: { type: string, format: uuid }
+    X-Correlation-Id:
+      name: X-Correlation-Id
+      in: header
+      required: false
+      description: Agrupa todas las llamadas de una misma reserva.
+      schema: { type: string }
+    traceparent:
+      name: traceparent
+      in: header
+      required: false
+      description: W3C Trace Context.
+      schema: { type: string, pattern: '^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$' }
+    X-Deadline-Ms:
+      name: X-Deadline-Ms
+      in: header
+      required: false
+      description: Presupuesto restante en ms. Si ≤ 0 el servicio responde 504 sin ejecutar trabajo.
+      schema: { type: integer, minimum: 0 }
+    Idempotency-Key:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Obligatorio en operaciones no idempotentes por naturaleza (§5.2).
+      schema: { type: string, minLength: 8, maxLength: 128 }
+    X-User-Id:
+      name: X-User-Id
+      in: header
+      required: false
+      description: Inyectado por el edge a partir del JWT; los servicios internos confían en él.
+      schema: { type: string }
+    TxId:
+      name: txId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    EventId:
+      name: eventId
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[A-Za-z0-9_-]{1,64}$' }
+  headers:
+    X-Request-Id:
+      description: Siempre presente en la respuesta.
+      schema: { type: string, format: uuid }
+    Idempotent-Replay:
+      description: '`true` si la respuesta es la original almacenada (no se re-ejecutó).'
+      schema: { type: string, enum: ['true'] }
+    Retry-After:
+      description: Segundos sugeridos antes de reintentar.
+      schema: { type: integer, minimum: 0 }
+    X-Leader-Id:
+      description: NodeId del líder actual (seat-lock).
+      schema: { type: integer }
+  responses:
+    Problem:
+      description: Error en formato RFC 9457.
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    RateLimited:
+      description: Rate limit o backpressure.
+      headers:
+        Retry-After: { $ref: '#/components/headers/Retry-After' }
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unavailable:
+      description: Dependencia no disponible (retryable=true).
+      headers:
+        Retry-After: { $ref: '#/components/headers/Retry-After' }
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    DeadlineExceeded:
+      description: Presupuesto X-Deadline-Ms agotado; no se ejecutó trabajo.
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Health:
+      description: Estado de salud.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Health' }
+    EventStream:
+      description: Server-Sent Events. Cada evento `data:` contiene un DomainEvent JSON.
+      content:
+        text/event-stream:
+          schema: { type: string }
+          example: |
+            event: leader_elected
+            id: 0192f0a1-...
+            data: {"type":"leader_elected","service":"seat-lock","nodeId":"2","ts":1732280000000,"traceId":"4bf9...","data":{"leaderId":2,"term":5,"electionMs":812}}
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, requestId, retryable]
+      properties:
+        type: { type: string, format: uri, example: 'https://skylock/errors/seat-already-locked' }
+        title: { type: string }
+        status: { type: integer, minimum: 400, maximum: 599 }
+        detail: { type: string }
+        instance: { type: string }
+        requestId: { type: string }
+        code:
+          type: string
+          description: Código estable de negocio.
+          enum:
+            - VALIDATION_ERROR
+            - UNAUTHORIZED
+            - FORBIDDEN
+            - NOT_FOUND
+            - SEAT_TAKEN
+            - SEATS_UNAVAILABLE
+            - IDEMPOTENCY_KEY_REUSE
+            - IDEMPOTENCY_IN_PROGRESS
+            - STALE_FENCING_TOKEN
+            - STALE_TERM
+            - STALE_EPOCH
+            - NOT_PRIMARY
+            - NOT_LEADER
+            - NOT_ENOUGH_REPLICAS
+            - REPLICATION_UNAVAILABLE
+            - HOLD_EXPIRED
+            - UNKNOWN_TX
+            - RATE_LIMITED
+            - BACKPRESSURE
+            - RETRY_BUDGET_EXHAUSTED
+            - CIRCUIT_OPEN
+            - DEADLINE_EXCEEDED
+            - DEPENDENCY_UNAVAILABLE
+            - CHAOS_BUSY
+            - CHAOS_FORBIDDEN_TARGET
+            - INJECTED_FAULT
+            - INTERNAL
+        retryable: { type: boolean }
+        retryAfterMs: { type: [integer, 'null'] }
+        errors:
+          type: array
+          description: Detalle de validación (Zod) cuando status=400.
+          items:
+            type: object
+            properties:
+              path: { type: string }
+              message: { type: string }
+    Health:
+      type: object
+      required: [status, checks]
+      properties:
+        status: { type: string, enum: [ok, degraded, fail] }
+        checks:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              ok: { type: boolean }
+              detail: { type: string }
+              latencyMs: { type: number }
+    Meta:
+      type: object
+      required: [service, version, nodeId, role, uptimeMs, buildSha]
+      properties:
+        service: { type: string, enum: [edge-proxy, seat-lock, pricing, booking, billing, chaos-autoscaler] }
+        version: { type: string }
+        nodeId: { type: string }
+        role:
+          type: string
+          description: 'seat-lock: LEADER|FOLLOWER|CANDIDATE|READ_ONLY · billing: PRIMARY|PASSIVE · resto: SINGLE|PEER'
+        leaderId: { type: [string, 'null'] }
+        uptimeMs: { type: integer }
+        buildSha: { type: string }
+    DomainEvent:
+      type: object
+      required: [id, type, service, nodeId, ts]
+      properties:
+        id: { type: string, format: uuid }
+        type:
+          type: string
+          enum:
+            - election_started
+            - leader_elected
+            - leader_stepped_down
+            - read_only_entered
+            - lock_acquired
+            - lock_released
+            - lock_expired
+            - seat_sold
+            - price_updated
+            - gossip_converged
+            - tx_phase
+            - billing_failover
+            - double_charge_prevented
+            - circuit_state_changed
+            - node_ejected
+            - chaos_started
+            - node_killed
+            - healed
+            - chaos_finished
+            - service_started
+            - service_stopping
+        service: { type: string }
+        nodeId: { type: string }
+        ts: { type: integer, description: epoch ms }
+        monotonicNs: { type: string, description: process.hrtime.bigint() como string }
+        traceId: { type: string }
+        data: { type: object, additionalProperties: true }
+    FaultSpec:
+      type: object
+      required: [mode, ratio, ttlMs]
+      properties:
+        mode: { type: string, enum: [error, latency, hang] }
+        ratio: { type: number, minimum: 0, maximum: 1 }
+        status: { type: integer, enum: [500, 502, 503] }
+        latencyMs: { type: integer, minimum: 0, maximum: 30000 }
+        routes:
+          type: array
+          items: { type: string }
+          description: Globs de ruta, p. ej. `/v1/reservations*`. Vacío = todas excepto /health/* y /internal/faults.
+        ttlMs: { type: integer, minimum: 1000, maximum: 120000 }
+    ActiveFault:
+      allOf:
+        - $ref: '#/components/schemas/FaultSpec'
+        - type: object
+          required: [id, expiresAt]
+          properties:
+            id: { type: string, format: uuid }
+            expiresAt: { type: integer }
+    SeatStatus:
+      type: string
+      enum: [AVAILABLE, LOCKED, SOLD]
+    Money:
+      type: integer
+      minimum: 0
+      description: Importe en centavos.

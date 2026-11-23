@@ -1,0 +1,316 @@
+openapi: 3.1.0
+info:
+  title: SkyLock pricing
+  version: 0.1.0
+  description: |
+    Precio dinámico por zona. 3 réplicas sin líder que convergen por gossip push-pull
+    (anti-entropía) con LWW y demanda particionada por origen. Ver ADR-0004.
+servers:
+  - url: http://pricing-1:7201
+  - url: http://pricing-2:7202
+  - url: http://pricing-3:7203
+security: []   # tráfico interno en skylock-net; las operaciones sensibles declaran su token
+tags:
+  - name: pricing
+  - name: gossip
+  - name: internal
+  - name: ops
+paths:
+  /v1/pricing/{eventId}:
+    get:
+      tags: [pricing]
+      operationId: getPricing
+      summary: Tarifas por zona en esta réplica, con indicador stale.
+      parameters:
+        - $ref: './common.yaml#/components/parameters/EventId'
+        - $ref: './common.yaml#/components/parameters/X-Deadline-Ms'
+      responses:
+        '200':
+          description: Tarifas por zona en esta réplica.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PricingView' }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+        '504': { $ref: './common.yaml#/components/responses/DeadlineExceeded' }
+  /v1/pricing/{eventId}/demand:
+    post:
+      tags: [pricing]
+      operationId: addDemand
+      summary: Incrementa la demanda de la zona (slice de esta réplica) y recalcula. Idempotente por key.
+      parameters:
+        - $ref: './common.yaml#/components/parameters/EventId'
+        - $ref: './common.yaml#/components/parameters/Idempotency-Key'
+        - $ref: './common.yaml#/components/parameters/X-Deadline-Ms'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [zone, delta]
+              properties:
+                zone: { type: string }
+                delta: { type: integer, minimum: 1, maximum: 100 }
+      responses:
+        '200':
+          description: Precio recalculado.
+          headers:
+            Idempotent-Replay: { $ref: './common.yaml#/components/headers/Idempotent-Replay' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ZonePrice' }
+        '400': { $ref: './common.yaml#/components/responses/Problem' }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+        '409': { $ref: './common.yaml#/components/responses/Problem' }
+  /v1/pricing/{eventId}/rebase:
+    post:
+      tags: [pricing]
+      operationId: rebase
+      summary: Cambia el precio base de una zona (admin). Escribe un BaseRecord LWW nuevo que se propaga por gossip.
+      security: [{ adminToken: [] }]
+      parameters:
+        - $ref: './common.yaml#/components/parameters/EventId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [zone, basePrice]
+              properties:
+                zone: { type: string }
+                basePrice: { $ref: './common.yaml#/components/schemas/Money' }
+      responses:
+        '200':
+          description: Aplicado localmente; se propaga por gossip.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [record, quote]
+                properties:
+                  record: { $ref: '#/components/schemas/BaseRecord' }
+                  quote: { $ref: '#/components/schemas/ZonePrice' }
+        '400': { $ref: './common.yaml#/components/responses/Problem' }
+        '401': { $ref: './common.yaml#/components/responses/Problem' }
+  /v1/gossip/state:
+    get:
+      tags: [gossip]
+      operationId: gossipState
+      summary: Estado del protocolo gossip (ronda, peers, convergencia).
+      responses:
+        '200':
+          description: Estado del protocolo en esta réplica.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GossipState' }
+  /internal/gossip/digest:
+    get:
+      tags: [internal]
+      operationId: gossipDigest
+      summary: Digest actual de la réplica.
+      responses:
+        '200':
+          description: Digest actual.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Digest' }
+  /internal/gossip/pull:
+    post:
+      tags: [internal]
+      operationId: gossipPull
+      summary: El iniciador envía su digest; el peer devuelve lo más nuevo que tiene y lo que quiere.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fromNode, round, digest]
+              properties:
+                fromNode: { type: string }
+                round: { type: integer }
+                digest: { $ref: '#/components/schemas/Digest' }
+      responses:
+        '200':
+          description: Diferencias.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [newer, want, digest]
+                properties:
+                  newer:
+                    type: array
+                    items: { $ref: '#/components/schemas/GossipRecord' }
+                  want:
+                    type: array
+                    items: { type: string }
+                  digest: { $ref: '#/components/schemas/Digest' }
+  /internal/gossip/push:
+    post:
+      tags: [internal]
+      operationId: gossipPush
+      summary: Envía al peer los registros que pidió en el pull.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fromNode, records]
+              properties:
+                fromNode: { type: string }
+                records:
+                  type: array
+                  items: { $ref: '#/components/schemas/GossipRecord' }
+      responses:
+        '200':
+          description: Resultado del merge.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [applied, ignoredOlder, rejectedFuture, digestHash]
+                properties:
+                  digestHash: { type: string, description: Hash del digest del receptor tras el merge }
+                  applied: { type: integer }
+                  ignoredOlder: { type: integer }
+                  rejectedFuture: { type: integer }
+  /internal/stream:
+    $ref: './common.yaml#/paths/~1internal~1stream'
+  /internal/faults:
+    $ref: './common.yaml#/paths/~1internal~1faults'
+  /health/live:
+    $ref: './common.yaml#/paths/~1health~1live'
+  /health/ready:
+    $ref: './common.yaml#/paths/~1health~1ready'
+  /health/startup:
+    $ref: './common.yaml#/paths/~1health~1startup'
+  /metrics:
+    $ref: './common.yaml#/paths/~1metrics'
+  /v1/meta:
+    $ref: './common.yaml#/paths/~1v1~1meta'
+components:
+  securitySchemes:
+    bearerAuth: { $ref: './common.yaml#/components/securitySchemes/bearerAuth' }
+    chaosToken: { $ref: './common.yaml#/components/securitySchemes/chaosToken' }
+    adminToken: { $ref: './common.yaml#/components/securitySchemes/adminToken' }
+  schemas:
+    RecordMeta:
+      type: object
+      required: [key, eventId, zone, updatedAt, origin, version]
+      properties:
+        key: { type: string, description: 'b|ev|zona, o|ev|zona o d|ev|zona|origen' }
+        eventId: { type: string }
+        zone: { type: string }
+        updatedAt: { type: integer, description: 'epoch ms; LWW por (updatedAt, origin)' }
+        origin: { type: string, description: nodeId que escribió }
+        version: { type: integer, description: contador monotónico del origen (version vector) }
+    BaseRecord:
+      allOf:
+        - $ref: '#/components/schemas/RecordMeta'
+        - type: object
+          required: [kind, basePrice]
+          properties:
+            kind: { const: base }
+            basePrice: { $ref: './common.yaml#/components/schemas/Money' }
+    OccupancyRecord:
+      allOf:
+        - $ref: '#/components/schemas/RecordMeta'
+        - type: object
+          required: [kind, occupancy, capacity]
+          properties:
+            kind: { const: occupancy }
+            occupancy: { type: number, minimum: 0, maximum: 1 }
+            capacity: { type: integer, minimum: 0 }
+    DemandRecord:
+      description: Un único escritor por clave (la clave incluye el origen) ⇒ LWW no pierde incrementos.
+      allOf:
+        - $ref: '#/components/schemas/RecordMeta'
+        - type: object
+          required: [kind, buckets]
+          properties:
+            kind: { const: demand }
+            buckets:
+              type: array
+              description: Buckets de DEMAND_BUCKET_MS dentro de la ventana deslizante.
+              items:
+                type: object
+                required: [startMs, count]
+                properties:
+                  startMs: { type: integer }
+                  count: { type: integer, minimum: 0 }
+    GossipRecord:
+      description: El precio NO se replica; se deriva de base + ocupación + demanda.
+      oneOf:
+        - $ref: '#/components/schemas/BaseRecord'
+        - $ref: '#/components/schemas/OccupancyRecord'
+        - $ref: '#/components/schemas/DemandRecord'
+    Digest:
+      type: object
+      required: [nodeId, versionVector, entries, hash]
+      properties:
+        nodeId: { type: string }
+        versionVector:
+          type: object
+          additionalProperties: { type: integer }
+        entries:
+          type: object
+          description: key → [updatedAt, origin, version]
+          additionalProperties:
+            type: array
+            prefixItems:
+              - { type: integer }
+              - { type: string }
+              - { type: integer }
+            minItems: 3
+            maxItems: 3
+        hash: { type: string, description: sha256 del digest canónico (para `converged`) }
+    ZonePrice:
+      type: object
+      required: [zone, basePrice, currentPrice, occupancy, capacity, demand, normalizedDemand, surge, updatedAt, origin]
+      properties:
+        zone: { type: string }
+        basePrice: { $ref: './common.yaml#/components/schemas/Money' }
+        currentPrice: { $ref: './common.yaml#/components/schemas/Money' }
+        occupancy: { type: number }
+        capacity: { type: [integer, 'null'] }
+        demand: { type: integer, description: Suma de todos los orígenes dentro de la ventana }
+        normalizedDemand: { type: number, description: 'min(1, demand / capacity)' }
+        surge: { type: number, description: currentPrice / basePrice, maximum: 2.5 }
+        updatedAt: { type: integer }
+        origin: { type: string }
+    PricingView:
+      type: object
+      required: [eventId, nodeId, stale, ageMs, converged, zones]
+      properties:
+        eventId: { type: string }
+        nodeId: { type: string }
+        stale: { type: boolean }
+        ageMs: { type: [integer, 'null'], description: ms desde el último intercambio exitoso }
+        converged: { type: boolean }
+        zones:
+          type: array
+          items: { $ref: '#/components/schemas/ZonePrice' }
+    GossipState:
+      type: object
+      required: [nodeId, round, peers, digestHash, lastRoundMs, converged, stale, records]
+      properties:
+        nodeId: { type: string }
+        round: { type: integer }
+        lastRoundMs: { type: [integer, 'null'] }
+        converged: { type: boolean }
+        stale: { type: boolean }
+        ageMs: { type: [integer, 'null'] }
+        digestHash: { type: string }
+        records: { type: integer }
+        peers:
+          type: array
+          items:
+            type: object
+            properties:
+              nodeId: { type: string }
+              reachable: { type: boolean }
+              digestHash: { type: [string, 'null'] }
+              lastContactMs: { type: [integer, 'null'] }

@@ -1,0 +1,433 @@
+openapi: 3.1.0
+info:
+  title: SkyLock billing
+  version: 0.1.0
+  description: |
+    Autorizaciones, capturas y recibos con réplica activo-pasivo (WAL síncrono, epochs).
+    El alias de red `billing` (en `skylock-alias-net`) apunta siempre al primario.
+    Un nodo PASSIVE rechaza escrituras con `409 NOT_PRIMARY`; un primario con epoch viejo
+    con `409 STALE_EPOCH`. Ver ADR-0006.
+servers:
+  - url: http://billing:7400
+    description: Alias móvil (primario actual)
+  - url: http://billing-primary:7400
+  - url: http://billing-passive:7400
+security: []   # tráfico interno en skylock-net; las operaciones sensibles declaran su token
+tags:
+  - name: authorizations
+  - name: receipts
+  - name: replication
+  - name: internal
+  - name: ops
+paths:
+  /v1/authorizations:
+    post:
+      tags: [authorizations]
+      operationId: authorize
+      summary: Prepare del 2PC — hold del importe. Idempotente por txId.
+      parameters:
+        - $ref: './common.yaml#/components/parameters/Idempotency-Key'
+        - $ref: './common.yaml#/components/parameters/X-Request-Id'
+        - $ref: './common.yaml#/components/parameters/X-Correlation-Id'
+        - $ref: './common.yaml#/components/parameters/traceparent'
+        - $ref: './common.yaml#/components/parameters/X-Deadline-Ms'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [txId, amountCents]
+              properties:
+                txId: { type: string, format: uuid }
+                amountCents: { $ref: './common.yaml#/components/schemas/Money' }
+                seatFencingToken:
+                  type: [string, 'null']
+                  description: Token de seat-lock, solo para auditoría cruzada.
+      responses:
+        '201':
+          description: Hold creado y replicado (sync).
+          headers:
+            Idempotent-Replay: { $ref: './common.yaml#/components/headers/Idempotent-Replay' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Authorization' }
+        '400': { $ref: './common.yaml#/components/responses/Problem' }
+        '409':
+          description: NOT_PRIMARY | STALE_EPOCH | IDEMPOTENCY_KEY_REUSE
+          content:
+            application/problem+json:
+              schema: { $ref: './common.yaml#/components/schemas/Problem' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+        '504': { $ref: './common.yaml#/components/responses/DeadlineExceeded' }
+  /v1/authorizations/{authId}/capture:
+    post:
+      tags: [authorizations]
+      operationId: capture
+      summary: Commit del 2PC. Dos capturas ⇒ 200 con el mismo recibo, nunca dos transacciones.
+      parameters:
+        - $ref: '#/components/parameters/AuthId'
+        - $ref: './common.yaml#/components/parameters/X-Deadline-Ms'
+      responses:
+        '200':
+          description: Capturado (o ya lo estaba).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Capture' }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+        '409':
+          description: HOLD_EXPIRED | NOT_PRIMARY | STALE_EPOCH
+          content:
+            application/problem+json:
+              schema: { $ref: './common.yaml#/components/schemas/Problem' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+  /v1/authorizations/{authId}/void:
+    post:
+      tags: [authorizations]
+      operationId: void
+      summary: Abort del 2PC. Idempotente.
+      parameters:
+        - $ref: '#/components/parameters/AuthId'
+      responses:
+        '200':
+          description: Anulado (o ya lo estaba).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Authorization' }
+        '409':
+          description: Ya CAPTURED (usar refund) | NOT_PRIMARY | STALE_EPOCH
+          content:
+            application/problem+json:
+              schema: { $ref: './common.yaml#/components/schemas/Problem' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+  /v1/authorizations/{authId}/refund:
+    post:
+      tags: [authorizations]
+      operationId: refund
+      summary: Compensación de saga sobre una captura (ADR-0005 §5). Idempotente.
+      parameters:
+        - $ref: '#/components/parameters/AuthId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, maxLength: 200 }
+      responses:
+        '200':
+          description: Reembolsado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Authorization' }
+        '409': { $ref: './common.yaml#/components/responses/Problem' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+  /v1/receipts/{receiptId}:
+    get:
+      tags: [receipts]
+      operationId: getReceipt
+      summary: Recibo determinista de una captura.
+      parameters:
+        - $ref: '#/components/parameters/ReceiptId'
+      responses:
+        '200':
+          description: Recibo determinista.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Receipt' }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+  /v1/receipts/{receiptId}/verify:
+    get:
+      tags: [receipts]
+      operationId: verifyReceipt
+      summary: Recalcula el hash del recibo y lo compara.
+      parameters:
+        - $ref: '#/components/parameters/ReceiptId'
+      responses:
+        '200':
+          description: Resultado de recalcular el hash.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [receiptId, valid, expectedHash, actualHash]
+                properties:
+                  receiptId: { type: string }
+                  valid: { type: boolean }
+                  expectedHash: { type: string }
+                  actualHash: { type: string }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+  /v1/replication/state:
+    get:
+      tags: [replication]
+      operationId: replicationState
+      summary: Rol, epoch y lag de replicación de este nodo.
+      responses:
+        '200':
+          description: Rol, epoch y lag de este nodo.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReplicationState' }
+  /v1/audit/ledger:
+    get:
+      tags: [replication]
+      operationId: auditLedger
+      summary: Totales para la invariante sum(captured) == sum(transactions) == sum(receipts).
+      responses:
+        '200':
+          description: Totales del nodo.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [capturedCents, transactionsCents, receiptsCents, duplicateTxIds, doubleChargePrevented]
+                properties:
+                  capturedCents: { type: integer }
+                  transactionsCents: { type: integer }
+                  receiptsCents: { type: integer }
+                  duplicateTxIds: { type: integer, description: Debe ser 0 }
+                  doubleChargePrevented: { type: integer }
+                  capturedTxIds:
+                    type: array
+                    items: { type: string }
+  /internal/replicate:
+    post:
+      tags: [internal]
+      operationId: replicateWal
+      summary: Recibe entradas WAL del primario (rechaza epochs viejos).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fromNode, epoch, entries]
+              properties:
+                fromNode: { type: integer, enum: [1, 2] }
+                epoch: { type: integer, minimum: 1 }
+                entries:
+                  type: array
+                  items: { $ref: '#/components/schemas/WalEntry' }
+      responses:
+        '200':
+          description: Aplicado.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ackLsn, epoch]
+                properties:
+                  ackLsn: { type: integer }
+                  epoch: { type: integer }
+        '409':
+          description: STALE_EPOCH — el emisor es un primario zombi y debe degradarse.
+          content:
+            application/problem+json:
+              schema: { $ref: './common.yaml#/components/schemas/Problem' }
+  /internal/wal:
+    get:
+      tags: [internal]
+      operationId: readWal
+      summary: Lectura del WAL para catch-up.
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Entradas WAL desde `from` (catch-up del pasivo).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries, lastLsn, epoch]
+                properties:
+                  entries:
+                    type: array
+                    items: { $ref: '#/components/schemas/WalEntry' }
+                  lastLsn: { type: integer }
+                  epoch: { type: integer }
+  /internal/promote:
+    post:
+      tags: [internal]
+      operationId: promote
+      summary: Llamado SOLO por el failover-controller. Requiere epoch mayor al actual.
+      security: [{ chaosToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [epoch]
+              properties:
+                epoch: { type: integer, minimum: 2 }
+                failoverStartedAt: { type: integer, description: 'epoch ms del primer health check fallido (métrica RTO)' }
+      responses:
+        '200':
+          description: Ahora PRIMARY.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReplicationState' }
+        '409': { $ref: './common.yaml#/components/responses/Problem' }
+  /internal/demote:
+    post:
+      tags: [internal]
+      operationId: demote
+      summary: Degrada el nodo a PASSIVE (failover-controller).
+      security: [{ chaosToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [epoch]
+              properties:
+                epoch: { type: integer }
+      responses:
+        '200':
+          description: Ahora PASSIVE.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReplicationState' }
+  /internal/solo:
+    post:
+      tags: [internal]
+      operationId: enterSolo
+      summary: El failover-controller declara caído al pasivo; el primario deja de exigir su ACK (modo solitario).
+      description: |
+        Solo válido con el epoch actual del primario. El modo termina solo cuando el peer vuelve y se pone
+        al día. Mientras dura, RPO > 0 (ADR-0006, notas F4). El fencing de zombis se mantiene.
+      security: [{ chaosToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [epoch]
+              properties:
+                epoch: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Estado tras entrar en modo solitario.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReplicationState' }
+        '409': { $ref: './common.yaml#/components/responses/Problem' }
+  /internal/tx/{txId}:
+    get:
+      tags: [internal]
+      operationId: billingTxStatus
+      summary: Estado de la autorización de un txId (recovery de booking).
+      parameters:
+        - $ref: './common.yaml#/components/parameters/TxId'
+      responses:
+        '200':
+          description: Estado de la autorización del txId.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [txId, state]
+                properties:
+                  txId: { type: string }
+                  state: { type: string, enum: [UNKNOWN_TX, HELD, CAPTURED, VOIDED, REFUNDED, EXPIRED] }
+                  authId: { type: [string, 'null'] }
+                  receiptId: { type: [string, 'null'] }
+                  epoch: { type: [integer, 'null'] }
+  /internal/stream:
+    $ref: './common.yaml#/paths/~1internal~1stream'
+  /internal/faults:
+    $ref: './common.yaml#/paths/~1internal~1faults'
+  /health/live:
+    $ref: './common.yaml#/paths/~1health~1live'
+  /health/ready:
+    $ref: './common.yaml#/paths/~1health~1ready'
+  /health/startup:
+    $ref: './common.yaml#/paths/~1health~1startup'
+  /metrics:
+    $ref: './common.yaml#/paths/~1metrics'
+  /v1/meta:
+    $ref: './common.yaml#/paths/~1v1~1meta'
+components:
+  securitySchemes:
+    bearerAuth: { $ref: './common.yaml#/components/securitySchemes/bearerAuth' }
+    chaosToken: { $ref: './common.yaml#/components/securitySchemes/chaosToken' }
+    adminToken: { $ref: './common.yaml#/components/securitySchemes/adminToken' }
+  parameters:
+    AuthId:
+      name: authId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ReceiptId:
+      name: receiptId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  schemas:
+    Authorization:
+      type: object
+      required: [authId, txId, amountCents, status, epoch, expiresAt]
+      properties:
+        authId: { type: string, format: uuid }
+        txId: { type: string, format: uuid }
+        amountCents: { $ref: './common.yaml#/components/schemas/Money' }
+        status: { type: string, enum: [HELD, CAPTURED, VOIDED, REFUNDED] }
+        epoch: { type: integer, description: fencing_token = epoch del primario que la creó }
+        expiresAt: { type: integer }
+    Capture:
+      type: object
+      required: [authId, transactionId, receiptId, receiptNo, amountCents]
+      properties:
+        authId: { type: string }
+        transactionId: { type: string }
+        receiptId: { type: string }
+        receiptNo: { type: string }
+        amountCents: { type: integer }
+    Receipt:
+      type: object
+      required: [receiptId, transactionId, payload, hash, issuedAt]
+      properties:
+        receiptId: { type: string }
+        transactionId: { type: string }
+        payload:
+          type: object
+          required: [txId, authId, amountCents, epoch, issuedAt, receiptNo]
+          properties:
+            txId: { type: string }
+            authId: { type: string }
+            amountCents: { type: integer }
+            epoch: { type: integer }
+            issuedAt: { type: integer }
+            receiptNo: { type: string }
+        hash: { type: string, description: sha256 del payload canónico }
+        issuedAt: { type: integer }
+    WalEntry:
+      type: object
+      required: [lsn, epoch, op, payload]
+      properties:
+        lsn: { type: integer }
+        epoch: { type: integer }
+        op: { type: string, enum: [AUTHORIZE, CAPTURE, VOID, REFUND, EXPIRE] }
+        payload: { type: object, additionalProperties: true }
+    ReplicationState:
+      type: object
+      required: [nodeId, role, epoch, lastLsn, commitLsn, peerAckLsn, lagLsn, syncReplication, solo, fingerprint]
+      properties:
+        commitLsn: { type: integer }
+        solo: { type: boolean, description: Primario confirmando sin ACK del pasivo (peer cercado) }
+        fingerprint: { type: string, description: Huella del ledger; dos nodos convergidos la comparten }
+        nodeId: { type: integer }
+        role: { type: string, enum: [PRIMARY, PASSIVE] }
+        epoch: { type: integer }
+        lastLsn: { type: integer }
+        peerAckLsn: { type: [integer, 'null'] }
+        lagLsn: { type: integer }
+        syncReplication: { type: boolean }
+

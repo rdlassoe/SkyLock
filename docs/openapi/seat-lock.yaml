@@ -1,0 +1,542 @@
+openapi: 3.1.0
+info:
+  title: SkyLock seat-lock
+  version: 0.1.0
+  description: |
+    Gestor de bloqueos distribuido (3 réplicas, Bully + quórum 2/3, log replicado,
+    leases y fencing tokens). Ver ADR-0003.
+
+    **Escrituras** solo en el líder: un seguidor responde `307` con `Location` del líder.
+    **Lecturas** en cualquier réplica (consistencia eventual acotada, `X-Applied-Lsn`).
+servers:
+  - url: http://seat-lock-1:7001
+  - url: http://seat-lock-2:7002
+  - url: http://seat-lock-3:7003
+security: []   # tráfico interno en skylock-net; las operaciones sensibles declaran su token
+tags:
+  - name: locks
+  - name: seats
+  - name: cluster
+  - name: internal
+  - name: ops
+paths:
+  /v1/locks:
+    post:
+      tags: [locks]
+      operationId: acquireLock
+      summary: Prepare del 2PC. Bloquea todos los asientos o ninguno (RF-SEAT-04/06).
+      description: |
+        La idempotencia es por `txId` (RF-SEAT-06): repetir con el mismo `txId` y asientos devuelve
+        el mismo lock; con otros asientos ⇒ 409 IDEMPOTENCY_KEY_REUSE. Un `503 NOT_ENOUGH_REPLICAS`
+        significa **resultado incierto** (la entrada pudo replicarse): reintentar con el mismo `txId`.
+      parameters:
+        - $ref: './common.yaml#/components/parameters/X-Request-Id'
+        - $ref: './common.yaml#/components/parameters/X-Correlation-Id'
+        - $ref: './common.yaml#/components/parameters/traceparent'
+        - $ref: './common.yaml#/components/parameters/X-Deadline-Ms'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LockRequest' }
+      responses:
+        '201':
+          description: Lock confirmado por quórum.
+          headers:
+            X-Request-Id: { $ref: './common.yaml#/components/headers/X-Request-Id' }
+            Idempotent-Replay: { $ref: './common.yaml#/components/headers/Idempotent-Replay' }
+            X-Leader-Id: { $ref: './common.yaml#/components/headers/X-Leader-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LockGranted' }
+        '307': { $ref: '#/components/responses/RedirectToLeader' }
+        '400': { $ref: './common.yaml#/components/responses/Problem' }
+        '409':
+          description: SEAT_TAKEN | IDEMPOTENCY_KEY_REUSE
+          headers:
+            X-Request-Id: { $ref: './common.yaml#/components/headers/X-Request-Id' }
+          content:
+            application/problem+json:
+              schema: { $ref: './common.yaml#/components/schemas/Problem' }
+        '429': { $ref: './common.yaml#/components/responses/RateLimited' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+        '504': { $ref: './common.yaml#/components/responses/DeadlineExceeded' }
+  /v1/locks/{txId}/renew:
+    post:
+      tags: [locks]
+      operationId: renewLock
+      summary: Renueva el lease de un lock vigente (mismo fencingToken).
+      parameters:
+        - $ref: './common.yaml#/components/parameters/TxId'
+        - $ref: './common.yaml#/components/parameters/X-Deadline-Ms'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fencingToken, ttlMs]
+              properties:
+                fencingToken: { $ref: '#/components/schemas/FencingToken' }
+                ttlMs: { type: integer, minimum: 1000, maximum: 60000 }
+      responses:
+        '200':
+          description: Lease extendido.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LockGranted' }
+        '307': { $ref: '#/components/responses/RedirectToLeader' }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+        '409': { $ref: './common.yaml#/components/responses/Problem' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+  /v1/locks/{txId}/confirm:
+    post:
+      tags: [locks]
+      operationId: confirmLock
+      summary: Commit del 2PC — LOCKED → SOLD. Idempotente.
+      parameters:
+        - $ref: './common.yaml#/components/parameters/TxId'
+        - $ref: './common.yaml#/components/parameters/X-Deadline-Ms'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fencingToken]
+              properties:
+                fencingToken: { $ref: '#/components/schemas/FencingToken' }
+      responses:
+        '200':
+          description: Asientos vendidos (o ya lo estaban con este token).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TxStatus' }
+        '307': { $ref: '#/components/responses/RedirectToLeader' }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+        '409':
+          description: STALE_FENCING_TOKEN (lock expirado/reasignado).
+          content:
+            application/problem+json:
+              schema: { $ref: './common.yaml#/components/schemas/Problem' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+  /v1/locks/{txId}/compensate:
+    post:
+      tags: [locks]
+      operationId: compensateLock
+      summary: Compensación de saga — SOLD → AVAILABLE para este txId (ADR-0005 §5). Idempotente.
+      parameters:
+        - $ref: './common.yaml#/components/parameters/TxId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fencingToken, reason]
+              properties:
+                fencingToken: { $ref: '#/components/schemas/FencingToken' }
+                reason: { type: string, maxLength: 200 }
+      responses:
+        '200':
+          description: Compensado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TxStatus' }
+        '307': { $ref: '#/components/responses/RedirectToLeader' }
+        '409': { $ref: './common.yaml#/components/responses/Problem' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+  /v1/locks/{txId}:
+    delete:
+      tags: [locks]
+      operationId: releaseLock
+      summary: Abort del 2PC. Idempotente (liberar algo inexistente → 200).
+      parameters:
+        - $ref: './common.yaml#/components/parameters/TxId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fencingToken]
+              properties:
+                fencingToken:
+                  oneOf:
+                    - $ref: '#/components/schemas/FencingToken'
+                    - type: 'null'
+                  description: null permitido cuando el coordinador nunca recibió el token (prepare con timeout).
+      responses:
+        '200':
+          description: Liberado (o nunca existió).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TxStatus' }
+        '307': { $ref: '#/components/responses/RedirectToLeader' }
+        '409': { $ref: './common.yaml#/components/responses/Problem' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+  /v1/events:
+    post:
+      tags: [seats]
+      operationId: createEvent
+      summary: Alta de evento y su mapa de asientos (seed). Se replica por log.
+      security: [{ adminToken: [] }]
+      parameters:
+        - $ref: './common.yaml#/components/parameters/Idempotency-Key'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EventSeed' }
+      responses:
+        '201': { description: Evento creado. }
+        '307': { $ref: '#/components/responses/RedirectToLeader' }
+        '409': { $ref: './common.yaml#/components/responses/Problem' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+  /v1/events/{eventId}/seats:
+    get:
+      tags: [seats]
+      operationId: getSeats
+      summary: Mapa de asientos (lectura local en cualquier réplica).
+      parameters:
+        - $ref: './common.yaml#/components/parameters/EventId'
+      responses:
+        '200':
+          description: Mapa de asientos.
+          headers:
+            X-Applied-Lsn: { schema: { type: integer } }
+            X-Replica-Lag-Ms: { schema: { type: integer } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SeatMap' }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+  /v1/cluster/state:
+    get:
+      tags: [cluster]
+      operationId: clusterState
+      summary: Vista del nodo sobre el clúster (rol, líder, term, LSN).
+      responses:
+        '200':
+          description: Vista del nodo sobre el clúster.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClusterState' }
+  /v1/audit/invariants:
+    get:
+      tags: [cluster]
+      operationId: auditInvariants
+      summary: Resultado del check periódico RF-SEAT-09 (para verify-invariants.ts).
+      responses:
+        '200':
+          description: Invariantes.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [checkedAt, violations, events]
+                properties:
+                  checkedAt: { type: integer }
+                  violations: { type: integer }
+                  events:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        eventId: { type: string }
+                        capacity: { type: integer }
+                        sold: { type: integer }
+                        locked: { type: integer }
+                        soldTokens:
+                          type: object
+                          description: seatId → fencingToken del SOLD (invariante 5).
+                          additionalProperties: { type: string }
+  /internal/election:
+    post:
+      tags: [internal]
+      operationId: bullyElection
+      summary: Mensaje ELECTION de un ID menor. Respuesta OK = "yo me encargo".
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [candidateId, term]
+              properties:
+                candidateId: { $ref: '#/components/schemas/NodeId' }
+                term: { type: integer, minimum: 0 }
+      responses:
+        '200':
+          description: OK (answer).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [answer, fromId, term]
+                properties:
+                  answer: { type: string, enum: [OK] }
+                  fromId: { $ref: '#/components/schemas/NodeId' }
+                  term: { type: integer }
+  /internal/coordinator:
+    post:
+      tags: [internal]
+      operationId: bullyCoordinator
+      summary: Mensaje COORDINATOR. Un ACK cuenta como voto para el quórum (RF-SEAT-03).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [leaderId, term]
+              properties:
+                leaderId: { $ref: '#/components/schemas/NodeId' }
+                term: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: ACK o NACK.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ack, fromId, term, lastTerm, lastLsn]
+                properties:
+                  ack: { type: boolean }
+                  reason: { type: string, enum: [STALE_TERM, HIGHER_ID_ALIVE] }
+                  fromId: { $ref: '#/components/schemas/NodeId' }
+                  term: { type: integer }
+                  lastTerm: { type: integer }
+                  lastLsn: { type: integer }
+  /internal/heartbeat:
+    post:
+      tags: [internal]
+      operationId: heartbeat
+      summary: AppendEntries sin entradas (heartbeat cada 200 ms); el ACK alimenta el lease del líder.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AppendEntries' }
+      responses:
+        '200':
+          description: ACK o rechazo (STALE_TERM / LOG_MISMATCH) en el cuerpo.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AppendEntriesReply' }
+  /internal/replicate:
+    post:
+      tags: [internal]
+      operationId: replicate
+      summary: AppendEntries con entradas del lock_log (líder → seguidor).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AppendEntries' }
+      responses:
+        '200':
+          description: |
+            `ack:true` ⇒ entradas persistidas. `ack:false` con `reason: STALE_TERM` ⇒ el emisor es un
+            líder obsoleto y debe degradarse; con `LOG_MISMATCH` ⇒ reenviar desde `lastLsn + 1`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AppendEntriesReply' }
+  /internal/log:
+    get:
+      tags: [internal]
+      operationId: readLog
+      summary: Lectura del log para catch-up del nuevo líder o de un seguidor atrasado.
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema: { type: integer, minimum: 1 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 5000, default: 1000 }
+      responses:
+        '200':
+          description: Entradas desde `from`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries, lastLsn, lastTerm]
+                properties:
+                  entries:
+                    type: array
+                    items: { $ref: '#/components/schemas/LogEntry' }
+                  lastLsn: { type: integer }
+                  lastTerm: { type: integer }
+  /internal/tx/{txId}:
+    get:
+      tags: [internal]
+      operationId: txStatus
+      summary: Estado del txId para el recovery daemon de booking.
+      parameters:
+        - $ref: './common.yaml#/components/parameters/TxId'
+      responses:
+        '200':
+          description: Estado conocido.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TxStatus' }
+        '307': { $ref: '#/components/responses/RedirectToLeader' }
+  /internal/stream:
+    $ref: './common.yaml#/paths/~1internal~1stream'
+  /internal/faults:
+    $ref: './common.yaml#/paths/~1internal~1faults'
+  /health/live:
+    $ref: './common.yaml#/paths/~1health~1live'
+  /health/ready:
+    $ref: './common.yaml#/paths/~1health~1ready'
+  /health/startup:
+    $ref: './common.yaml#/paths/~1health~1startup'
+  /metrics:
+    $ref: './common.yaml#/paths/~1metrics'
+  /v1/meta:
+    $ref: './common.yaml#/paths/~1v1~1meta'
+components:
+  securitySchemes:
+    bearerAuth: { $ref: './common.yaml#/components/securitySchemes/bearerAuth' }
+    chaosToken: { $ref: './common.yaml#/components/securitySchemes/chaosToken' }
+    adminToken: { $ref: './common.yaml#/components/securitySchemes/adminToken' }
+  responses:
+    RedirectToLeader:
+      description: No soy líder. Seguir `Location` (máx. 1 salto).
+      headers:
+        Location:
+          schema: { type: string, format: uri }
+        X-Leader-Id: { $ref: './common.yaml#/components/headers/X-Leader-Id' }
+  schemas:
+    NodeId:
+      type: integer
+      enum: [1, 2, 3]
+    FencingToken:
+      type: string
+      pattern: '^[0-9]{1,19}$'
+      description: BIGINT `(term << 32) | lsn` serializado como string (excede Number.MAX_SAFE_INTEGER).
+    LockRequest:
+      type: object
+      required: [eventId, seatIds, txId, ttlMs]
+      properties:
+        eventId: { type: string }
+        seatIds:
+          type: array
+          minItems: 1
+          maxItems: 10
+          uniqueItems: true
+          items: { type: string }
+        txId: { type: string, format: uuid }
+        ttlMs: { type: integer, minimum: 1000, maximum: 60000, default: 10000 }
+    LockGranted:
+      type: object
+      required: [txId, state, seatIds, fencingToken, expiresAt, leaderId, term]
+      properties:
+        txId: { type: string, format: uuid }
+        state: { type: string, enum: [LOCKED, SOLD, RELEASED, EXPIRED, COMPENSATED] }
+        seatIds: { type: array, items: { type: string } }
+        fencingToken: { $ref: '#/components/schemas/FencingToken' }
+        expiresAt: { type: integer }
+        leaderId: { $ref: '#/components/schemas/NodeId' }
+        term: { type: integer }
+    TxStatus:
+      type: object
+      required: [txId, state]
+      properties:
+        txId: { type: string, format: uuid }
+        state: { type: string, enum: [UNKNOWN_TX, LOCKED, SOLD, RELEASED, EXPIRED, COMPENSATED] }
+        fencingToken: { oneOf: [{ $ref: '#/components/schemas/FencingToken' }, { type: 'null' }] }
+        seatIds: { type: array, items: { type: string } }
+        expiresAt: { type: [integer, 'null'] }
+    EventSeed:
+      type: object
+      required: [eventId, name, zones]
+      properties:
+        eventId: { type: string }
+        name: { type: string }
+        zones:
+          type: array
+          minItems: 1
+          description: 'Σ rows × seatsPerRow ≤ 5000 por evento (acota una entrada del log replicado, ADR-0003 rev. F10); si no, 400.'
+          items:
+            type: object
+            required: [zone, rows, seatsPerRow]
+            properties:
+              zone: { type: string }
+              rows: { type: integer, minimum: 1, maximum: 100 }
+              seatsPerRow: { type: integer, minimum: 1, maximum: 26, description: 'Letras A..Z por fila' }
+    SeatMap:
+      type: object
+      required: [eventId, capacity, appliedLsn, seats]
+      properties:
+        eventId: { type: string }
+        capacity: { type: integer }
+        appliedLsn: { type: integer }
+        seats:
+          type: array
+          items:
+            type: object
+            required: [seatId, seatNumber, zone, status]
+            properties:
+              seatId: { type: string }
+              seatNumber: { type: string, example: 14C }
+              zone: { type: string }
+              status: { $ref: './common.yaml#/components/schemas/SeatStatus' }
+              txId: { type: [string, 'null'] }
+              expiresAt: { type: [integer, 'null'] }
+    LogEntry:
+      type: object
+      required: [lsn, term, cmd]
+      properties:
+        lsn: { type: integer, minimum: 1 }
+        term: { type: integer, minimum: 1 }
+        cmd:
+          type: object
+          required: [op]
+          description: Comando determinista; `expiresAt` lo fija el líder al proponerlo.
+          properties:
+            op: { type: string, enum: [NOOP, CREATE_EVENT, LOCK, RENEW, CONFIRM, RELEASE, EXPIRE, COMPENSATE] }
+          additionalProperties: true
+    AppendEntries:
+      type: object
+      required: [leaderId, term, prevLsn, prevTerm, entries, commitLsn]
+      properties:
+        leaderId: { $ref: '#/components/schemas/NodeId' }
+        term: { type: integer, minimum: 1 }
+        prevLsn: { type: integer, minimum: 0 }
+        prevTerm: { type: integer, minimum: 0 }
+        commitLsn: { type: integer, minimum: 0 }
+        entries:
+          type: array
+          maxItems: 5000
+          items: { $ref: '#/components/schemas/LogEntry' }
+    AppendEntriesReply:
+      type: object
+      required: [ack, term, lastLsn]
+      properties:
+        ack: { type: boolean }
+        reason: { type: string, enum: [STALE_TERM, LOG_MISMATCH] }
+        term: { type: integer }
+        lastLsn: { type: integer }
+    ClusterState:
+      type: object
+      required: [nodeId, role, leaderId, term, peers, lastHeartbeatMs, logLsn, commitLsn]
+      properties:
+        nodeId: { $ref: '#/components/schemas/NodeId' }
+        role: { type: string, enum: [LEADER, FOLLOWER, CANDIDATE, READ_ONLY] }
+        leaderId: { oneOf: [{ $ref: '#/components/schemas/NodeId' }, { type: 'null' }] }
+        term: { type: integer }
+        logLsn: { type: integer }
+        commitLsn: { type: integer }
+        lastHeartbeatMs: { type: [integer, 'null'], description: ms desde el último heartbeat recibido/ack de mayoría }
+        peers:
+          type: array
+          items:
+            type: object
+            properties:
+              nodeId: { $ref: '#/components/schemas/NodeId' }
+              url: { type: string }
+              reachable: { type: boolean }
+              lastAckMs: { type: [integer, 'null'] }
+              matchLsn: { type: [integer, 'null'] }

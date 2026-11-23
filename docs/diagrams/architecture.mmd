@@ -1,0 +1,73 @@
+%% SkyLock — arquitectura de referencia (ADR-0002, ADR-0007)
+flowchart TB
+    browser["Navegador<br/>Panel de operaciones"]
+    k6["k6 / clientes"]
+
+    subgraph net["skylock-net (bridge)"]
+        frontend["frontend :3000<br/>nginx + React"]
+        edge["edge-proxy :8080<br/>p2c · retries+jitter · CB<br/>retry budget · rate limit · SSE"]
+
+        subgraph sl["seat-lock — Bully + quórum 2/3"]
+            sl1["seat-lock-1 :7001"]
+            sl2["seat-lock-2 :7002"]
+            sl3["seat-lock-3 :7003"]
+        end
+
+        subgraph pr["pricing — gossip push-pull"]
+            pr1["pricing-1 :7201"]
+            pr2["pricing-2 :7202"]
+            pr3["pricing-3 :7203"]
+        end
+
+        booking["booking :7300<br/>Coordinador 2PC + recovery"]
+
+        subgraph bl["billing — activo/pasivo"]
+            blp["billing-primary :7401→7400"]
+            blb["billing-passive :7402→7400"]
+        end
+
+        chaos["chaos-autoscaler :7500<br/>escenarios CH-01..10<br/>self-heal · failover-controller"]
+        tp["toxiproxy :8474<br/>proxies por enlace dirigido"]
+        pg[("postgres :5432<br/>1 base por nodo")]
+    end
+
+    subgraph alias["skylock-alias-net (solo alias móviles)"]
+        aliasBilling(["alias: billing"])
+        aliasLeader(["alias: seat-lock-leader"])
+    end
+
+    dock{{"Docker Engine<br/>/var/run/docker.sock"}}
+
+    browser --> frontend
+    frontend -- "REST + SSE /api" --> edge
+    k6 --> edge
+
+    edge -- "vía tp: edge-booking" --> booking
+    edge -- "vía tp: edge-pr-N" --> pr
+    edge -- "vía tp: edge-sl-N (lecturas)" --> sl
+    edge -- "receipts" --> aliasBilling
+    edge -- "/v1/chaos/*" --> chaos
+
+    booking -- "prepare/commit/abort<br/>307 → líder" --> sl
+    booking -- "hold/capture/void" --> aliasBilling
+    booking -- "demand + quote" --> pr
+    aliasBilling -.-> blp
+
+    sl1 <-- "heartbeat · election ·<br/>replicate (vía tp sl-i-j)" --> sl2
+    sl2 <--> sl3
+    sl1 <--> sl3
+    pr1 <-- "gossip (vía tp pr-i-j)" --> pr2
+    pr2 <--> pr3
+    pr1 <--> pr3
+    blp -- "WAL síncrono (vía tp bl-1-2)" --> blb
+    pr -- "occupancy (lectura)" --> sl
+
+    chaos -- "dockerode" --> dock
+    chaos -- "toxics" --> tp
+    chaos -- "health 500 ms · promote" --> bl
+    chaos -. "mueve alias" .-> alias
+
+    sl --- pg
+    pr --- pg
+    booking --- pg
+    bl --- pg

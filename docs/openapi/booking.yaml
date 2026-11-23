@@ -1,0 +1,234 @@
+openapi: 3.1.0
+info:
+  title: SkyLock booking
+  version: 0.1.0
+  description: Coordinador 2PC con write-ahead log, recovery daemon y compensación. Ver ADR-0005.
+servers:
+  - url: http://booking:7300
+security: []   # tráfico interno en skylock-net; las operaciones sensibles declaran su token
+tags:
+  - name: reservations
+  - name: internal
+  - name: ops
+paths:
+  /v1/reservations:
+    post:
+      tags: [reservations]
+      operationId: createReservation
+      summary: Crea una reserva mediante 2PC (seat-lock + billing).
+      parameters:
+        - $ref: './common.yaml#/components/parameters/Idempotency-Key'
+        - $ref: './common.yaml#/components/parameters/X-User-Id'
+        - $ref: './common.yaml#/components/parameters/X-Request-Id'
+        - $ref: './common.yaml#/components/parameters/X-Correlation-Id'
+        - $ref: './common.yaml#/components/parameters/traceparent'
+        - $ref: './common.yaml#/components/parameters/X-Deadline-Ms'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReservationRequest' }
+      responses:
+        '201':
+          description: COMMITTED.
+          headers:
+            X-Request-Id: { $ref: './common.yaml#/components/headers/X-Request-Id' }
+            Idempotent-Replay: { $ref: './common.yaml#/components/headers/Idempotent-Replay' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReservationResult' }
+        '202':
+          description: |
+            Decisión COMMIT persistida pero fase 2 aún en curso (el recovery la completará), o tx in-doubt.
+            Repetir con el mismo Idempotency-Key devuelve el estado actual (replay).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReservationResult' }
+        '400': { $ref: './common.yaml#/components/responses/Problem' }
+        '409':
+          description: SEATS_UNAVAILABLE | IDEMPOTENCY_KEY_REUSE
+          content:
+            application/problem+json:
+              schema: { $ref: './common.yaml#/components/schemas/Problem' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+        '504': { $ref: './common.yaml#/components/responses/DeadlineExceeded' }
+    get:
+      tags: [reservations]
+      operationId: listReservations
+      summary: Últimas transacciones (para la vista de trazas del panel).
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: state
+          in: query
+          schema: { $ref: '#/components/schemas/TxState' }
+      responses:
+        '200':
+          description: Lista.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ReservationSummary' }
+  /v1/reservations/{txId}:
+    get:
+      tags: [reservations]
+      operationId: getReservation
+      summary: Detalle de la transacción con su waterfall de fases.
+      parameters:
+        - $ref: './common.yaml#/components/parameters/TxId'
+      responses:
+        '200':
+          description: Estado + historial de fases (waterfall).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReservationDetail' }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+  /v1/audit/summary:
+    get:
+      tags: [reservations]
+      operationId: auditSummary
+      summary: Conteos por estado y transacciones no terminales viejas (invariante 4).
+      parameters:
+        - name: eventId
+          in: query
+          required: false
+          description: Si se indica, `committed` lista las COMMITTED de ese evento (auditoría cruzada).
+          schema: { type: string }
+      responses:
+        '200':
+          description: Resumen.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [byState, nonTerminalOlderThan30s, committed]
+                properties:
+                  byState:
+                    type: object
+                    additionalProperties: { type: integer }
+                  nonTerminalOlderThan30s: { type: integer }
+                  committed:
+                    type: array
+                    description: txId + fencingToken + authId de cada COMMITTED (invariantes 3 y 5).
+                    items:
+                      type: object
+                      properties:
+                        txId: { type: string }
+                        fencingToken: { type: string }
+                        authId: { type: string }
+                        amountCents: { type: integer }
+  /internal/recovery/run:
+    post:
+      tags: [internal]
+      operationId: runRecovery
+      summary: Fuerza una pasada del recovery daemon (pruebas).
+      security: [{ chaosToken: [] }]
+      responses:
+        '200':
+          description: Resultado de una pasada del recovery daemon.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scanned, committed, aborted, compensated, unknown]
+                properties:
+                  scanned: { type: integer }
+                  committed: { type: integer }
+                  aborted: { type: integer }
+                  compensated: { type: integer }
+                  unknown: { type: integer }
+  /internal/stream:
+    $ref: './common.yaml#/paths/~1internal~1stream'
+  /internal/faults:
+    $ref: './common.yaml#/paths/~1internal~1faults'
+  /health/live:
+    $ref: './common.yaml#/paths/~1health~1live'
+  /health/ready:
+    $ref: './common.yaml#/paths/~1health~1ready'
+  /health/startup:
+    $ref: './common.yaml#/paths/~1health~1startup'
+  /metrics:
+    $ref: './common.yaml#/paths/~1metrics'
+  /v1/meta:
+    $ref: './common.yaml#/paths/~1v1~1meta'
+components:
+  securitySchemes:
+    bearerAuth: { $ref: './common.yaml#/components/securitySchemes/bearerAuth' }
+    chaosToken: { $ref: './common.yaml#/components/securitySchemes/chaosToken' }
+    adminToken: { $ref: './common.yaml#/components/securitySchemes/adminToken' }
+  schemas:
+    ParticipantPhase:
+      type: string
+      enum: [NONE, PREPARED, COMMITTED, ABORTED, COMPENSATED]
+    TxState:
+      type: string
+      enum: [INIT, PREPARING, PREPARED, COMMITTING, COMMITTED, ABORTING, ABORTED, COMPENSATING, COMPENSATED, UNKNOWN]
+    ReservationRequest:
+      type: object
+      required: [eventId, seatIds]
+      properties:
+        eventId: { type: string }
+        seatIds:
+          type: array
+          minItems: 1
+          maxItems: 10
+          uniqueItems: true
+          items: { type: string }
+        userId:
+          type: string
+          description: Ignorado si viene X-User-Id (el edge lo fija desde el JWT).
+    ReservationResult:
+      type: object
+      required: [transactionId, status, totalCents, traceId]
+      properties:
+        transactionId: { type: string, format: uuid }
+        status: { $ref: '#/components/schemas/TxState' }
+        receiptUrl: { type: [string, 'null'] }
+        totalCents: { $ref: './common.yaml#/components/schemas/Money' }
+        traceId: { type: string }
+    ReservationSummary:
+      type: object
+      required: [transactionId, state, eventId, seatIds, createdAt]
+      properties:
+        transactionId: { type: string }
+        state: { $ref: '#/components/schemas/TxState' }
+        eventId: { type: string }
+        seatIds: { type: array, items: { type: string } }
+        amountCents: { type: integer }
+        createdAt: { type: integer }
+        durationMs: { type: [integer, 'null'] }
+    ReservationDetail:
+      allOf:
+        - $ref: '#/components/schemas/ReservationSummary'
+        - type: object
+          required: [decision, attempts, phases]
+          properties:
+            correlationId: { type: string }
+            decision: { type: [string, 'null'], enum: [COMMIT, ABORT, null] }
+            reason:
+              type: [string, 'null']
+              description: 'Motivo del abort/compensación: SEATS_UNAVAILABLE, DEPENDENCY_UNAVAILABLE, DEADLINE_EXCEEDED, PRESUMED_ABORT, …'
+            fencingToken: { type: [string, 'null'] }
+            authId: { type: [string, 'null'] }
+            receiptId: { type: [string, 'null'] }
+            seatPhase: { $ref: '#/components/schemas/ParticipantPhase' }
+            billingPhase: { $ref: '#/components/schemas/ParticipantPhase' }
+            attempts: { type: integer }
+            traceId: { type: string }
+            phases:
+              type: array
+              description: Filas de tx_log, en orden (waterfall de la UI).
+              items:
+                type: object
+                required: [seq, phase, participant, startedAt]
+                properties:
+                  seq: { type: integer }
+                  phase: { type: string, enum: [pricing, prepare, decision, commit, abort, compensate, recovery] }
+                  participant: { type: string, enum: [coordinator, seat-lock, billing, pricing] }
+                  startedAt: { type: integer }
+                  durationMs: { type: [integer, 'null'] }
+                  outcome: { type: string, enum: [ok, error, timeout, skipped] }
+                  httpStatus: { type: [integer, 'null'] }
+                  detail: { type: [string, 'null'] }

@@ -1,0 +1,315 @@
+openapi: 3.1.0
+info:
+  title: SkyLock chaos-autoscaler
+  version: 0.1.0
+  description: |
+    Orquestador de resiliencia: escenarios CH-01..CH-10 con aserciones declarativas y
+    veredicto, self-heal por reconciliación (Docker SDK), failover-controller de billing y
+    reconciliador del alias `seat-lock-leader`. Ver ADR-0006 y ADR-0007.
+servers:
+  - url: http://chaos-autoscaler:7500
+security: []   # tráfico interno en skylock-net; las operaciones sensibles declaran su token
+tags:
+  - name: chaos
+  - name: topology
+  - name: ops
+paths:
+  /v1/chaos/scenarios:
+    get:
+      tags: [chaos]
+      operationId: listScenarios
+      summary: Catálogo de escenarios CH-01..CH-10 con sus aserciones.
+      responses:
+        '200':
+          description: Catálogo.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Scenario' }
+  /v1/chaos/run:
+    post:
+      tags: [chaos]
+      operationId: runScenario
+      summary: Lanza un experimento de caos (máx. 1 destructivo a la vez).
+      security: [{ chaosToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RunRequest' }
+      responses:
+        '202':
+          description: Aceptado; seguir timelineUrl.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RunAccepted' }
+        '400': { $ref: './common.yaml#/components/responses/Problem' }
+        '401': { $ref: './common.yaml#/components/responses/Problem' }
+        '403':
+          description: CHAOS_FORBIDDEN_TARGET (fuera de allowlist, p. ej. postgres).
+          content:
+            application/problem+json:
+              schema: { $ref: './common.yaml#/components/schemas/Problem' }
+        '409':
+          description: CHAOS_BUSY (ya hay un experimento destructivo en curso).
+          content:
+            application/problem+json:
+              schema: { $ref: './common.yaml#/components/schemas/Problem' }
+  /v1/chaos/experiments:
+    get:
+      tags: [chaos]
+      operationId: listExperiments
+      summary: Experimentos recientes.
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        '200':
+          description: Experimentos recientes.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Experiment' }
+  /v1/chaos/experiments/{experimentId}:
+    get:
+      tags: [chaos]
+      operationId: getExperiment
+      summary: Estado, timeline, métricas y veredicto de un experimento.
+      parameters:
+        - $ref: '#/components/parameters/ExperimentId'
+      responses:
+        '200':
+          description: Estado, timeline, métricas antes/después y veredicto.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Experiment' }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+  /v1/chaos/experiments/{experimentId}/stop:
+    post:
+      tags: [chaos]
+      operationId: stopExperiment
+      summary: Rollback inmediato (toxics, redes, contenedores, faults). Si falla ⇒ DIRTY.
+      security: [{ chaosToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/ExperimentId'
+      responses:
+        '200':
+          description: Experimento detenido.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Experiment' }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+  /v1/heal/state:
+    get:
+      tags: [topology]
+      operationId: healState
+      summary: Estado del self-heal (plantillas de estado deseado capturadas al arrancar).
+      responses:
+        '200':
+          description: Self-heal habilitado y miembros de grupos de réplica vigilados.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled, desired]
+                properties:
+                  enabled: { type: boolean }
+                  desired: { type: array, items: { type: string }, example: [skylock-seatlock-1, skylock-pricing-2] }
+  /v1/topology:
+    get:
+      tags: [topology]
+      operationId: topology
+      summary: Contenedores reales del proyecto vía Docker SDK.
+      responses:
+        '200':
+          description: Contenedores reales (Docker SDK) filtrados por label del proyecto.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Topology' }
+  /v1/failover/state:
+    get:
+      tags: [topology]
+      operationId: failoverState
+      summary: Estado del failover-controller de billing.
+      responses:
+        '200':
+          description: Estado del failover-controller de billing.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [primaryNode, primaryContainer, consecutiveFailures, passiveFailures, epoch]
+                properties:
+                  primaryNode: { type: [integer, 'null'] }
+                  primaryContainer: { type: [string, 'null'] }
+                  consecutiveFailures: { type: integer }
+                  passiveFailures: { type: integer }
+                  epoch: { type: integer }
+                  lastTick:
+                    type: object
+                    description: Duración de las fases del último tick (diagnóstico de detección lenta)
+                    additionalProperties: { type: number }
+                  lastFailover:
+                    type: [object, 'null']
+                    properties:
+                      at: { type: integer }
+                      oldPrimary: { type: integer }
+                      newPrimary: { type: integer }
+                      epoch: { type: integer }
+                      totalMs: { type: integer }
+                      detectMs: { type: integer }
+                      promoteMs: { type: integer }
+                      aliasMs: { type: integer }
+  /v1/events:
+    get:
+      tags: [chaos]
+      operationId: chaosEvents
+      summary: Timeline en vivo (SSE) — chaos_started, node_killed, healed, chaos_finished...
+      responses:
+        '200': { $ref: './common.yaml#/components/responses/EventStream' }
+  /internal/stream:
+    $ref: './common.yaml#/paths/~1internal~1stream'
+  /health/live:
+    $ref: './common.yaml#/paths/~1health~1live'
+  /health/ready:
+    $ref: './common.yaml#/paths/~1health~1ready'
+  /health/startup:
+    $ref: './common.yaml#/paths/~1health~1startup'
+  /metrics:
+    $ref: './common.yaml#/paths/~1metrics'
+  /v1/meta:
+    $ref: './common.yaml#/paths/~1v1~1meta'
+components:
+  securitySchemes:
+    bearerAuth: { $ref: './common.yaml#/components/securitySchemes/bearerAuth' }
+    chaosToken: { $ref: './common.yaml#/components/securitySchemes/chaosToken' }
+    adminToken: { $ref: './common.yaml#/components/securitySchemes/adminToken' }
+  parameters:
+    ExperimentId:
+      name: experimentId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  schemas:
+    ScenarioId:
+      type: string
+      enum: [CH-01, CH-02, CH-03, CH-04, CH-05, CH-06, CH-07, CH-08, CH-09, CH-10]
+    Assertion:
+      type: object
+      required: [id, description, metric, op, threshold]
+      properties:
+        id: { type: string, example: new_leader_within }
+        description: { type: string }
+        metric:
+          type: string
+          description: Fuente del valor (evento del timeline, métrica Prometheus o snapshot de API).
+          example: 'timeline:leader_elected.ts - timeline:node_killed.ts'
+        op: { type: string, enum: ['<', '<=', '==', '>=', '>', '!='] }
+        threshold: { type: number }
+        unit: { type: string, example: ms }
+    AssertionResult:
+      allOf:
+        - $ref: '#/components/schemas/Assertion'
+        - type: object
+          required: [observed, pass]
+          properties:
+            observed: { type: [number, 'null'] }
+            pass: { type: boolean }
+            evidence: { type: string }
+    Scenario:
+      type: object
+      required: [id, name, description, risk, destructive, durationMs, assertions]
+      properties:
+        id: { $ref: '#/components/schemas/ScenarioId' }
+        name: { type: string }
+        description: { type: string }
+        risk: { type: string, enum: [low, medium, high] }
+        destructive: { type: boolean }
+        durationMs: { type: integer }
+        implementation: { type: string, description: 'Mecanismo real (ver ADR-0007 §2).' }
+        params:
+          type: object
+          description: JSON Schema de los parámetros aceptados.
+          additionalProperties: true
+        assertions:
+          type: array
+          items: { $ref: '#/components/schemas/Assertion' }
+    RunRequest:
+      type: object
+      required: [scenario]
+      properties:
+        scenario: { $ref: '#/components/schemas/ScenarioId' }
+        params:
+          type: object
+          additionalProperties: true
+          example: { target: leader, durationMs: 20000, loadRps: 50 }
+        generateLoad:
+          type: boolean
+          default: true
+          description: Si true, el orquestador genera tráfico de reservas durante el experimento.
+    RunAccepted:
+      type: object
+      required: [experimentId, timelineUrl]
+      properties:
+        experimentId: { type: string, format: uuid }
+        timelineUrl: { type: string, example: /v1/chaos/experiments/0192.../ }
+    Experiment:
+      type: object
+      required: [experimentId, scenario, status, startedAt, timeline, assertions]
+      properties:
+        experimentId: { type: string, format: uuid }
+        scenario: { $ref: '#/components/schemas/ScenarioId' }
+        status: { type: string, enum: [PENDING, RUNNING, ROLLING_BACK, FINISHED, DIRTY] }
+        verdict: { type: [string, 'null'], enum: [PASS, FAIL, null] }
+        startedAt: { type: integer }
+        finishedAt: { type: [integer, 'null'] }
+        traceId: { type: string }
+        params: { type: object, additionalProperties: true }
+        timeline:
+          type: array
+          items: { $ref: './common.yaml#/components/schemas/DomainEvent' }
+        measurements:
+          type: object
+          description: Valores medidos por el escenario (ms, tasas, conteos); entrada de las aserciones.
+          additionalProperties: { type: number }
+        load:
+          type: [object, 'null']
+          description: Resumen de la carga de reservas generada vía edge durante el experimento.
+          properties:
+            requests: { type: integer }
+            successRate: { type: number }
+            p95Ms: { type: integer }
+            statuses:
+              type: object
+              description: Histograma de códigos HTTP (0 = error de red/timeout).
+              additionalProperties: { type: integer }
+        error: { type: [string, 'null'], description: Excepción del escenario (⇒ FAIL) }
+        assertions:
+          type: array
+          items: { $ref: '#/components/schemas/AssertionResult' }
+        artifactPath: { type: [string, 'null'], example: artifacts/chaos/CH-01-20261122T101500Z.json }
+        rollbackError: { type: [string, 'null'] }
+    Topology:
+      type: object
+      required: [ts, containers]
+      properties:
+        ts: { type: integer }
+        containers:
+          type: array
+          items:
+            type: object
+            required: [name, service, state, health]
+            properties:
+              name: { type: string }
+              service: { type: string }
+              replicaGroup: { type: [string, 'null'] }
+              nodeId: { type: [string, 'null'] }
+              state: { type: string, enum: [created, running, paused, restarting, removing, exited, dead, missing] }
+              health: { type: string, enum: [starting, healthy, unhealthy, none] }
+              role: { type: [string, 'null'] }
+              aliases: { type: array, items: { type: string } }
+              chaosTarget: { type: boolean }
+              cpuNano: { type: [integer, 'null'] }

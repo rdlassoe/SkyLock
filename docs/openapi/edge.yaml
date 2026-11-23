@@ -1,0 +1,321 @@
+openapi: 3.1.0
+info:
+  title: SkyLock edge-proxy
+  version: 0.1.0
+  description: |
+    Única puerta de entrada. Aplica, en este orden: request-id/traceparent → rate limit →
+    auth (JWT) → deadline → selección de nodo (p2c, excluye ejected y circuitos abiertos) →
+    intento con timeout = presupuesto/(intentos restantes) → retry con backoff + full jitter
+    si `retryable` y hay retry budget → respuesta.
+
+    Reintenta solo métodos idempotentes o peticiones con `Idempotency-Key` (RF-EDGE-08).
+    Política (ADR-0008): balanceo p2c, 3 intentos con backoff + full jitter, retry budget 0.5
+    (amplificación ≤ ≈1.5×), circuit breaker por nodo (≥ 5 fallos, ≥ 50 % y ≥ 20 peticiones en 10 s),
+    outlier ejection (3 health checks), rate limit por usuario 20/40 y por IP 1000/2000, JWT HS256.
+servers:
+  - url: http://localhost:8080
+tags:
+  - name: public
+  - name: cluster
+  - name: chaos
+  - name: ops
+security:
+  - bearerAuth: []
+paths:
+  /v1/reservations:
+    post:
+      tags: [public]
+      operationId: edgeCreateReservation
+      summary: → booking. Deadline 4000 ms. Sin Idempotency-Key ⇒ 400 (nunca se reintenta sin key).
+      parameters:
+        - $ref: './common.yaml#/components/parameters/Idempotency-Key'
+        - $ref: './common.yaml#/components/parameters/X-Request-Id'
+        - $ref: './common.yaml#/components/parameters/X-Correlation-Id'
+        - $ref: './common.yaml#/components/parameters/traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './booking.yaml#/components/schemas/ReservationRequest' }
+      responses:
+        '201':
+          description: Reserva confirmada.
+          headers:
+            X-Request-Id: { $ref: './common.yaml#/components/headers/X-Request-Id' }
+            X-Edge-Attempts: { schema: { type: integer }, description: Intentos realizados por el edge }
+          content:
+            application/json:
+              schema: { $ref: './booking.yaml#/components/schemas/ReservationResult' }
+        '202':
+          description: Commit decidido, fase 2 en curso.
+          content:
+            application/json:
+              schema: { $ref: './booking.yaml#/components/schemas/ReservationResult' }
+        '400': { $ref: './common.yaml#/components/responses/Problem' }
+        '401': { $ref: './common.yaml#/components/responses/Problem' }
+        '409': { $ref: './common.yaml#/components/responses/Problem' }
+        '429': { $ref: './common.yaml#/components/responses/RateLimited' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+        '504': { $ref: './common.yaml#/components/responses/DeadlineExceeded' }
+  /v1/reservations/{txId}:
+    get:
+      tags: [public]
+      operationId: edgeGetReservation
+      summary: → booking (añadido para la vista de traza del panel).
+      parameters:
+        - $ref: './common.yaml#/components/parameters/TxId'
+      responses:
+        '200':
+          description: Detalle con fases.
+          content:
+            application/json:
+              schema: { $ref: './booking.yaml#/components/schemas/ReservationDetail' }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+  /v1/events/{eventId}/seats:
+    get:
+      tags: [public]
+      operationId: edgeGetSeats
+      summary: → cualquier réplica seat-lock (lectura). Deadline 800 ms.
+      security: []
+      parameters:
+        - $ref: './common.yaml#/components/parameters/EventId'
+      responses:
+        '200':
+          description: Mapa de asientos.
+          content:
+            application/json:
+              schema: { $ref: './seat-lock.yaml#/components/schemas/SeatMap' }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+        '429': { $ref: './common.yaml#/components/responses/RateLimited' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+  /v1/events/{eventId}/pricing:
+    get:
+      tags: [public]
+      operationId: edgeGetPricing
+      summary: → cualquier réplica pricing. Con circuito abierto en todas ⇒ último valor cacheado con stale=true.
+      security: []
+      parameters:
+        - $ref: './common.yaml#/components/parameters/EventId'
+      responses:
+        '200':
+          description: Tarifas.
+          headers:
+            X-Served-From: { schema: { type: string, enum: [upstream, edge-cache] } }
+          content:
+            application/json:
+              schema: { $ref: './pricing.yaml#/components/schemas/PricingView' }
+        '429': { $ref: './common.yaml#/components/responses/RateLimited' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+  /v1/receipts/{receiptId}:
+    get:
+      tags: [public]
+      operationId: edgeGetReceipt
+      summary: → billing (alias móvil).
+      parameters:
+        - name: receiptId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Recibo.
+          content:
+            application/json:
+              schema: { $ref: './billing.yaml#/components/schemas/Receipt' }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+  /v1/cluster:
+    get:
+      tags: [cluster]
+      operationId: edgeCluster
+      summary: Vista agregada de todos los clústeres + estado de resiliencia del edge.
+      security: []
+      responses:
+        '200':
+          description: Agregado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClusterAggregate' }
+  /v1/stream:
+    get:
+      tags: [cluster]
+      operationId: edgeStream
+      summary: SSE que multiplexa `/internal/stream` de todos los nodos + eventos propios del edge.
+      security: []
+      parameters:
+        - name: Last-Event-ID
+          in: header
+          required: false
+          schema: { type: string }
+        - name: types
+          in: query
+          required: false
+          description: Filtro CSV de tipos de DomainEvent.
+          schema: { type: string }
+      responses:
+        '200': { $ref: './common.yaml#/components/responses/EventStream' }
+  /v1/chaos/scenarios:
+    get:
+      tags: [chaos]
+      operationId: edgeChaosScenarios
+      summary: Proxy transparente a chaos-autoscaler `/v1/chaos/scenarios`.
+      security: []
+      responses:
+        '200':
+          description: Ver chaos.yaml.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: './chaos.yaml#/components/schemas/Scenario' }
+  /v1/chaos/run:
+    post:
+      tags: [chaos]
+      operationId: edgeChaosRun
+      summary: Proxy a chaos-autoscaler. Reenvía X-Chaos-Token sin inspeccionarlo. No se reintenta.
+      security: [{ chaosToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './chaos.yaml#/components/schemas/RunRequest' }
+      responses:
+        '202':
+          description: Experimento aceptado.
+          content:
+            application/json:
+              schema: { $ref: './chaos.yaml#/components/schemas/RunAccepted' }
+        '401': { $ref: './common.yaml#/components/responses/Problem' }
+        '409': { $ref: './common.yaml#/components/responses/Problem' }
+  /v1/chaos/experiments/{experimentId}:
+    get:
+      tags: [chaos]
+      operationId: edgeChaosExperiment
+      summary: Proxy a chaos-autoscaler — estado y veredicto de un experimento.
+      security: []
+      parameters:
+        - $ref: './chaos.yaml#/components/parameters/ExperimentId'
+      responses:
+        '200':
+          description: Ver chaos.yaml.
+          content:
+            application/json:
+              schema: { $ref: './chaos.yaml#/components/schemas/Experiment' }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+  /v1/chaos/experiments/{experimentId}/stop:
+    post:
+      tags: [chaos]
+      operationId: edgeChaosStop
+      summary: Proxy a chaos-autoscaler — rollback de un experimento.
+      security: [{ chaosToken: [] }]
+      parameters:
+        - $ref: './chaos.yaml#/components/parameters/ExperimentId'
+      responses:
+        '200':
+          description: Rollback ejecutado.
+          content:
+            application/json:
+              schema: { $ref: './chaos.yaml#/components/schemas/Experiment' }
+        '404': { $ref: './common.yaml#/components/responses/Problem' }
+  /v1/topology:
+    get:
+      tags: [cluster]
+      operationId: edgeTopology
+      summary: Proxy a chaos-autoscaler `/v1/topology` (contenedores reales para el panel).
+      security: []
+      responses:
+        '200':
+          description: Ver chaos.yaml.
+          content:
+            application/json:
+              schema: { $ref: './chaos.yaml#/components/schemas/Topology' }
+        '503': { $ref: './common.yaml#/components/responses/Unavailable' }
+  /v1/edge/upstreams:
+    get:
+      tags: [cluster]
+      operationId: edgeUpstreams
+      summary: Estado interno de balanceo, circuitos, ejection y retry budget.
+      security: []
+      responses:
+        '200':
+          description: Estado.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/UpstreamState' }
+  /internal/faults:
+    $ref: './common.yaml#/paths/~1internal~1faults'
+  /health/live:
+    $ref: './common.yaml#/paths/~1health~1live'
+  /health/ready:
+    $ref: './common.yaml#/paths/~1health~1ready'
+  /health/startup:
+    $ref: './common.yaml#/paths/~1health~1startup'
+  /metrics:
+    $ref: './common.yaml#/paths/~1metrics'
+  /v1/meta:
+    $ref: './common.yaml#/paths/~1v1~1meta'
+components:
+  securitySchemes:
+    bearerAuth: { $ref: './common.yaml#/components/securitySchemes/bearerAuth' }
+    chaosToken: { $ref: './common.yaml#/components/securitySchemes/chaosToken' }
+    adminToken: { $ref: './common.yaml#/components/securitySchemes/adminToken' }
+  schemas:
+    UpstreamState:
+      type: object
+      required: [upstream, node, url, ready, circuit, ejected, inflight]
+      properties:
+        upstream: { type: string, enum: [booking, seat-lock, pricing, billing, chaos-autoscaler] }
+        node: { type: string }
+        url: { type: string }
+        ready: { type: boolean }
+        circuit: { type: string, enum: [closed, open, half_open] }
+        ejected: { type: boolean }
+        ejectedUntil: { type: [integer, 'null'] }
+        consecutiveHealthFailures: { type: integer }
+        inflight: { type: integer }
+        ewmaLatencyMs: { type: number }
+        isLeader: { type: [boolean, 'null'] }
+    ClusterAggregate:
+      type: object
+      required: [ts, seatLock, pricing, billing, booking, edge]
+      properties:
+        ts: { type: integer }
+        seatLock:
+          type: object
+          properties:
+            leaderId: { type: [integer, 'null'] }
+            term: { type: integer }
+            mode: { type: string, enum: [WRITABLE, READ_ONLY, ELECTING] }
+            nodes:
+              type: array
+              items: { $ref: './seat-lock.yaml#/components/schemas/ClusterState' }
+        pricing:
+          type: object
+          properties:
+            converged: { type: boolean }
+            nodes:
+              type: array
+              items: { $ref: './pricing.yaml#/components/schemas/GossipState' }
+        billing:
+          type: object
+          properties:
+            primaryNode: { type: [integer, 'null'] }
+            epoch: { type: integer }
+            nodes:
+              type: array
+              items: { $ref: './billing.yaml#/components/schemas/ReplicationState' }
+        booking:
+          type: object
+          properties:
+            ready: { type: boolean }
+            indoubt: { type: integer }
+        edge:
+          type: object
+          properties:
+            retryBudgetTokens: { type: number }
+            upstreams:
+              type: array
+              items: { $ref: '#/components/schemas/UpstreamState' }

@@ -1,0 +1,45 @@
+%% Elección Bully con activación por quórum (ADR-0003). Caso: muere el líder 3.
+sequenceDiagram
+    autonumber
+    participant N1 as seat-lock-1
+    participant N2 as seat-lock-2
+    participant N3 as seat-lock-3 (líder, term=4)
+
+    N3->>N1: heartbeat {term:4, commitLsn:120}
+    N3->>N2: heartbeat {term:4, commitLsn:120}
+    Note over N3: docker kill (CH-01)
+
+    Note over N1,N2: 3 heartbeats perdidos (600 ms)
+    N1->>N2: ELECTION {candidate:1}
+    N1-xN3: ELECTION {candidate:1} (sin respuesta)
+    N2-->>N1: OK (soy mayor, me encargo)
+    N2-xN3: ELECTION {candidate:2} (sin respuesta)
+    Note over N2: electionTimeout 300–600 ms sin respuesta de IDs mayores
+
+    N2->>N1: COORDINATOR {leader:2, term:5}
+    N2-xN3: COORDINATOR {leader:2, term:5}
+    N1-->>N2: ACK {term:5, lastTerm:4, lastLsn:120}
+    Note over N2: acks+1 = 2 ≥ QUORUM_SIZE → puede liderar
+
+    alt N1 tiene log más completo
+        N2->>N1: GET /internal/log?from=119
+        N1-->>N2: entradas 119..120
+    end
+    Note over N2: aplica log, reaper de expirados,<br/>term=5, publica leader_elected (RTO < 5 s)
+    N2->>N1: heartbeat {term:5}
+
+    Note over N3: vuelve (self-heal CH-08)
+    N3->>N2: ELECTION {candidate:3}
+    N2-->>N3: OK
+    Note over N3: nadie mayor → propone term 6 (BULLY_PREEMPT=true)
+    N3->>N2: COORDINATOR {leader:3, term:6}
+    N3->>N1: COORDINATOR {leader:3, term:6}
+    N2-->>N3: ACK {lastLsn:135}
+    N1-->>N3: ACK {lastLsn:135}
+    N3->>N2: GET /internal/log?from=121
+    N2-->>N3: entradas 121..135
+    Note over N3: líder term=6 con log completo
+
+    rect rgb(255, 235, 235)
+    Note over N1,N3: Partición {3} | {1,2}: N3 no recibe ACKs de mayoría en 500 ms → READ_ONLY (503 NOT_ENOUGH_REPLICAS).<br/>{1,2} eligen a 2 con term 7. Al sanar, N3 ve term 7 > 6 en un heartbeat, se degrada y luego reclama con term 8.
+    end

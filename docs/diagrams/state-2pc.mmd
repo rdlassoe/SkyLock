@@ -1,0 +1,30 @@
+%% Máquina de estados persistida de booking.transactions (ADR-0005)
+stateDiagram-v2
+    [*] --> INIT: POST /v1/reservations
+    INIT --> PREPARING: WAL escrito antes de enviar prepare
+    INIT --> ABORTED: precio no disponible / validación
+
+    PREPARING --> PREPARED: todos los prepare OK
+    PREPARING --> ABORTING: algún prepare falla o timeout
+    PREPARING --> ABORTING: recovery - presumed abort (sin decisión)
+
+    PREPARED --> COMMITTING: decision=COMMIT persistida (commit point)
+    PREPARED --> ABORTING: deadline agotado antes del commit point
+
+    COMMITTING --> COMMITTED: todos confirman
+    COMMITTING --> COMMITTING: recovery re-envía commit (idempotente)
+    COMMITTING --> COMPENSATING: participante rompió la promesa (lease/hold expirado)
+    COMMITTING --> UNKNOWN: participante responde UNKNOWN_TX
+
+    ABORTING --> ABORTED: todos abortan
+    ABORTING --> ABORTING: recovery re-envía abort
+
+    COMPENSATING --> COMPENSATED: compensate + refund/void OK
+    COMPENSATING --> COMPENSATING: recovery reintenta
+
+    UNKNOWN --> COMMITTED: resolución por log de participantes
+    UNKNOWN --> COMPENSATING: resolución por log de participantes
+
+    COMMITTED --> [*]
+    ABORTED --> [*]
+    COMPENSATED --> [*]

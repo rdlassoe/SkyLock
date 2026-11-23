@@ -1,0 +1,56 @@
+%% Reserva feliz + rama de abort (ADR-0005)
+sequenceDiagram
+    autonumber
+    actor C as Cliente
+    participant E as edge-proxy
+    participant B as booking
+    participant P as pricing-N
+    participant S as seat-lock (líder)
+    participant F as seat-lock (seguidor)
+    participant BL as billing (primario)
+    participant BP as billing (pasivo)
+
+    C->>E: POST /v1/reservations<br/>Idempotency-Key, Authorization
+    E->>E: rate limit · X-Request-Id · traceparent<br/>X-Deadline-Ms=4000 · elige nodo (p2c)
+    E->>B: POST /v1/reservations (deadline 3990)
+    B->>B: idempotency lookup (miss)<br/>¿participantes ready? sí
+    B->>P: POST /demand + GET /pricing (300 ms)
+    P-->>B: precio congelado
+    B->>B: WAL: INIT → PREPARING
+
+    par prepare (allSettled, 1500 ms)
+        B->>S: POST /v1/locks {txId, seatIds, ttlMs}
+        S->>S: append lock_log (committed=false)
+        S->>F: POST /internal/replicate
+        F-->>S: ack lsn
+        S-->>B: 201 {fencingToken, expiresAt}
+    and
+        B->>BL: POST /v1/authorizations {txId, amount}
+        BL->>BP: POST /internal/replicate {epoch, entries}
+        BP-->>BL: ackLsn
+        BL-->>B: 201 {authId, epoch}
+    end
+
+    alt todos preparados
+        B->>B: WAL: decision=COMMIT (commit point) → COMMITTING
+        par commit (1000 ms, reintentos)
+            B->>S: POST /v1/locks/{txId}/confirm {fencingToken}
+            S-->>B: 200 SOLD
+        and
+            B->>BL: POST /v1/authorizations/{authId}/capture
+            BL-->>B: 200 {receiptId}
+        end
+        B->>B: WAL: COMMITTED
+        B-->>E: 201 {transactionId, receiptUrl, traceId}
+        E-->>C: 201
+    else algún prepare falla / timeout
+        B->>B: WAL: decision=ABORT → ABORTING
+        par abort a TODOS
+            B->>S: DELETE /v1/locks/{txId}
+        and
+            B->>BL: POST /v1/authorizations/{authId}/void
+        end
+        B->>B: WAL: ABORTED
+        B-->>E: 409 SEATS_UNAVAILABLE (problem+json)
+        E-->>C: 409
+    end
