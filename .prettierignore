@@ -1,0 +1,10 @@
+dist
+node_modules
+artifacts
+coverage
+pnpm-lock.yaml
+docs
+*.md
+*.yml
+*.yaml
+infra

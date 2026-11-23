@@ -1,0 +1,21 @@
+# Reglas de lint para docs/openapi. Base: recommended de Redocly.
+# Desactivadas solo las que no aplican a un laboratorio interno (con motivo).
+extends:
+  - recommended
+apis:
+  edge: { root: docs/openapi/edge.yaml }
+  seat-lock: { root: docs/openapi/seat-lock.yaml }
+  pricing: { root: docs/openapi/pricing.yaml }
+  booking: { root: docs/openapi/booking.yaml }
+  billing: { root: docs/openapi/billing.yaml }
+  chaos: { root: docs/openapi/chaos.yaml }
+  common:
+    root: docs/openapi/common.yaml
+    rules:
+      no-unused-components: off   # es una librería de componentes para los demás contratos
+      no-empty-servers: off       # no es un servicio desplegable
+rules:
+  info-license: off               # proyecto académico sin licencia pública
+  tag-description: off
+  no-server-example.com: off
+  operation-4xx-response: warn

@@ -1,0 +1,51 @@
+{
+  "name": "skylock",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@9.12.3",
+  "engines": {
+    "node": ">=22.11 <25"
+  },
+  "scripts": {
+    "build": "pnpm -r run build",
+    "typecheck": "pnpm --filter @skylock/shared run build && pnpm -r run typecheck",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "compose:check": "docker compose config --quiet && docker compose -f docker-compose.yml -f docker-compose.chaos.yml --profile observability --profile chaos config --quiet",
+    "openapi:lint": "redocly lint",
+    "verify": "pnpm run lint && pnpm run format:check && pnpm run typecheck && pnpm run test && pnpm run compose:check && pnpm run openapi:lint",
+    "up": "docker compose up -d --build --wait",
+    "down": "docker compose down",
+    "checkpoint:f2": "tsx scripts/f2-checkpoint.ts",
+    "checkpoint:f3": "tsx scripts/f3-checkpoint.ts",
+    "checkpoint:f4": "tsx scripts/f4-checkpoint.ts",
+    "checkpoint:f5": "tsx scripts/f5-checkpoint.ts",
+    "checkpoint:f6": "tsx scripts/f6-checkpoint.ts",
+    "checkpoint:f8": "tsx scripts/f8-checkpoint.ts",
+    "chaos:run": "tsx scripts/chaos-run.ts",
+    "chaos:all": "tsx scripts/chaos-run.ts all",
+    "seed": "tsx scripts/seed.ts",
+    "demo": "tsx scripts/demo.ts",
+    "invariants": "tsx scripts/verify-invariants.ts",
+    "load:reservations": "docker compose -f docker-compose.yml -f docker-compose.chaos.yml --profile chaos run --rm k6 run /scripts/reservations.js",
+    "load:reads": "docker compose -f docker-compose.yml -f docker-compose.chaos.yml --profile chaos run --rm k6 run /scripts/reads.js",
+    "load:saturation": "docker compose -f docker-compose.yml -f docker-compose.chaos.yml --profile chaos run --rm k6 run /scripts/saturation.js",
+    "verify:stack": "pnpm run checkpoint:f2 && pnpm run checkpoint:f3 && pnpm run checkpoint:f4 && pnpm run checkpoint:f5 && pnpm run checkpoint:f6 && pnpm run checkpoint:f8 && pnpm run chaos:all && pnpm run invariants",
+    "evidence": "tsx scripts/evidence-index.ts"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.15.0",
+    "@redocly/cli": "1.25.11",
+    "@types/node": "22.9.0",
+    "eslint": "9.15.0",
+    "globals": "15.12.0",
+    "prettier": "3.3.3",
+    "tsx": "4.19.2",
+    "typescript": "5.6.3",
+    "typescript-eslint": "8.15.0",
+    "vitest": "2.1.5"
+  }
+}
