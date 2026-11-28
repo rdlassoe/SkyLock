@@ -16,3 +16,4 @@
 | 12 | Una instancia Postgres con una BD por nodo | Aislamiento lógico de réplicas, cabe en 8 GB | SPOF compartido (R-01) | ADR-0002; fuera de la allowlist de caos | Aceptado (límite de entorno) |
 | 13 | Self-heal por reconciliación | Vuelta automática al estado deseado | Puede interferir con experimentos ⇒ `hold()` | CH-08, `runner.test.ts` | Mantener |
 | 14 | Group commit en billing / lotes en seat-lock | Throughput bajo contención | Latencia de cola por esperar el lote | F5 (sin lotes: 598 abortos/1000) | Mantener |
+| 15 | **Control de admisión adaptativo** (AIMD por latencia, 503 inmediato) | Latencia acotada y sin colapso bajo sobrecarga: a 300 RPS p95 837–2709 → 293–299 ms, 103–4268 → 0 errores, recuperación inmediata | Rechaza el 7–18 % a 300 RPS con 503 rápido; límite por instancia de edge | A/B `artifacts/load/saturation-*-admission-{on,off}-v{2,3}.json`, `edge.test.ts` | Mantener (`ADMISSION_ENABLED=true`, ADR-0010) |

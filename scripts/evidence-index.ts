@@ -101,17 +101,27 @@ const rows: [string, string, { src: string; res: string }][] = [
   ['QA-09 (frío, pool pre-calentado)', 'idem', load('reservations-', (f) => f.includes('cold-warmpool'))],
   ['QA-10 Lecturas 500 RPS', '`tests/load/k6/reads.js`', load('reads-')],
   ['QA-11 Contención 20:1', '`scripts/f5-checkpoint.ts` (latencias en `evidence.burst`)', cp('f5', ['SOLD-1'])],
-  ['QA-12 Saturación', '`tests/load/k6/saturation.js`', load('saturation-')],
+  [
+    'QA-12 Saturación sin control de admisión',
+    '`tests/load/k6/saturation.js` (ADMISSION_ENABLED=false)',
+    load('saturation-', (f) => f.includes('admission-off-v3')),
+  ],
+  [
+    'QA-25 Saturación con control de admisión (R-23)',
+    '`tests/load/k6/saturation.js` (ADMISSION_ENABLED=true)',
+    load('saturation-', (f) => f.includes('admission-on-v3')),
+  ],
   ['QA-13 30 % de errores', '`scripts/f6-checkpoint.ts`', cp('f6', ['RNF08-SUCCESS', 'RNF08-AMP', 'AB-0.1'])],
   ['QA-14 Tormenta', 'CH-09 + `f6` STORM', chaos('CH-09')],
   ['QA-15 Pricing lento', 'CH-03', chaos('CH-03')],
   ['QA-16 Conexiones cortadas', 'CH-06', chaos('CH-06')],
+  ['QA-26 Fallo gris del líder (R-16)', 'CH-11', chaos('CH-11')],
   [
     'QA-17 Caos reproducible',
     '`pnpm chaos:all`',
     {
       src: 'artifacts/chaos/',
-      res: ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10']
+      res: ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11']
         .map((n) => `CH-${n} ${latest('artifacts/chaos', `CH-${n}-`)?.a.verdict ?? 'NO VERIFICADO'}`)
         .join(' · '),
     },

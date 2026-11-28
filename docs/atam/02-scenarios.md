@@ -56,3 +56,10 @@ artefacto que lo prueba están en [`06-evidence/README.md`](06-evidence/README.m
 | QA-22 | Atacante / error humano | Lanza caos sin token o contra un contenedor fuera de la allowlist | Operación normal | chaos-autoscaler | Rechazo; nada se toca | 401/403; Postgres, Toxiproxy y el propio orquestador nunca son objetivo |
 | QA-23 | Orquestador / SO | `docker kill` del coordinador con 20 tx en PREPARING | Ráfaga de reservas | booking (WAL + recovery) | Al volver, el recovery termina todas (presumed abort) | **20/20** terminales coherentes, **0 in-doubt**, 0 COMMITTED perdidos (RNF-05) |
 | QA-24 | Ingeniero | Cambia `RETRY_BUDGET_RATIO` / `CB_MINIMUM_REQUESTS` por entorno | Despliegue | edge (config) | El comportamiento cambia sin tocar código y es medible (A/B) | A/B reproducible en F6 con números distintos por configuración |
+
+## Escenarios añadidos en el ATAM v2 (2026-11-28)
+
+| ID | Fuente | Estímulo | Entorno | Artefacto | Respuesta | Medida de respuesta |
+|---|---|---|---|---|---|---|
+| QA-25 | Pico de demanda | 300 reservas/s sostenidas (por encima de la capacidad) | Datos limpios, en caliente | edge (control de admisión) | Lo que excede la capacidad se rechaza al instante; lo admitido mantiene su latencia | p95 de lo admitido < 400 ms (RNF-02), 0 errores 5xx/timeouts, rechazos con 503 + `Retry-After`. **Medido (2 A/B):** p95 293–299 ms, 0 errores, 7–18 % rechazado (sin control: p95 837–2709 ms, 103–4268 errores) |
+| QA-26 | Red / hardware degradado | Las respuestas de los seguidores al líder de seat-lock tardan +300 ms (fallo gris) | Carga de 8 reservas/s | seat-lock (detección de fallos) | El sistema sigue sirviendo y, idealmente, depone al líder lento | ≤ 1 líder por término, 0 violaciones, éxito ≥ 90 %. **Medido (CH-11, 3 corridas):** seguridad OK; éxito 83.5–87.8 % ⇒ **FAIL**; el líder no se reemplaza (R-16 abierto) |

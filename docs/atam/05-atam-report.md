@@ -96,7 +96,9 @@ Ordenados por impacto. Todos se corrigieron salvo indicación, y todos tienen me
    estrangulado era re-elegido líder y contaminaba los experimentos siguientes.
 6. **Readiness sin histéresis** generaba ráfagas de 503 por un único sondeo lento (CH-03).
 7. **Fallo gris** (R-16, no mitigado): un líder a 0.05 CPU sigue renovando su lease; las reservas
-   caen a 4.5–25 % de éxito mientras dura (sin violar la seguridad).
+   caen a 4.5–25 % de éxito mientras dura (sin violar la seguridad). En el ATAM v2 quedó como
+   escenario propio (CH-11, +300 ms en los enlaces del líder): 3/3 FAIL de disponibilidad (éxito
+   83.5–87.8 %, p95 ×8) sin reemplazo del líder.
 8. **Medir bien la seguridad del liderazgo.** CH-02 llegó a registrar "2 líderes": la muestra de las
    3 réplicas no es atómica y los logs mostraron que el líder viejo (término 618) se degradó 126 ms
    *antes* de que el nuevo (619) ganara. La aserción pasó a la propiedad formal (Election Safety: ≤ 1
@@ -105,17 +107,25 @@ Ordenados por impacto. Todos se corrigieron salvo indicación, y todos tienen me
    saturado, los ACK tardaban > 500 ms y el líder estaba 1.8–3 s en READ_ONLY (394 prepares abortados,
    0 violaciones); 2 de 4 secuencias F4→F5 fallaron. Lease 900 ms / sospecha 1000 ms ⇒ 3/3 PASS, a
    cambio de elegir en 1.35–2.58 s en lugar de ≈ 1.75 s.
-10. **Capacidad** (R-23, no mitigado): ≈ 200 RPS de reservas en este host; a 300 RPS la sobrecarga se
-   convierte en colas y timeouts (falta control de admisión en booking). Con 400 RPS el propio
-   Docker Desktop dejó de responder: el host es el límite del laboratorio.
+10. **Capacidad** (R-23, **mitigado en el ATAM v2**): en el v1, ≈ 200 RPS de reservas y colapso a
+   300 RPS. El v2 añadió un límite de concurrencia adaptativo en el edge (ADR-0010). En dos A/B a
+   300 RPS: sin control, p95 837–2709 ms y 103–4268 errores (en la segunda el sistema no se recuperó
+   solo en > 4 min); con control, p95 293–299 ms, 0 errores y recuperación inmediata, rechazando
+   rápido el 7–18 %. Con 400 RPS
+   el propio Docker Desktop dejó de responder: el host es el límite del laboratorio.
+11. **El log sin compactar degrada el sistema con el uso** (R-26, nuevo en el v2): tras ~300 000
+   entradas cada réplica de seat-lock ocupaba ~1 GB y bajo carga había elecciones en cadena. Parte del
+   "colapso a 300 RPS" del v1 se debía a esto. Y el log vuelve a crecer rápido: tras un día de
+   pruebas de carga, cada réplica pasó de 32 MB a ≈ 400 MB.
 
 ## 5. Riesgos priorizados
 
 | Prioridad | Riesgo | Estado |
 |---|---|---|
-| 1 | R-16 Fallo gris del líder | Abierto: deposición por latencia de replicación |
+| 1 | R-16 Fallo gris del líder | Abierto, medido con CH-11 (3/3 FAIL): deposición por latencia de replicación |
+| 1b | R-26 Log de seat-lock sin compactación | Abierto (nuevo): instantáneas + compactación; operativo: backup + reinicio |
 | 2 | R-21 Frío / ráfaga tras inactividad | Mitigado en disponibilidad; latencia residual |
-| 3 | R-23 Sin control de admisión | Abierto: límite de concurrencia con 503 rápido |
+| 3 | R-23 Sin control de admisión | **Mitigado** (ATAM v2): límite adaptativo en el edge, ADR-0010 |
 | 3b | R-24 Lease perdido bajo ráfaga | Mitigado (lease 900 ms); mejor: heartbeat por canal propio |
 | 4 | R-01 Postgres compartido (SPOF de laboratorio) | Aceptado (entorno) |
 | 5 | R-12 Ventana RPO > 0 en modo solitario | Aceptado, acotado por el catch-up |
@@ -128,8 +138,10 @@ Tabla completa: [`03-analysis.md` §4](03-analysis.md#4-riesgos).
 1. **Deponer líderes lentos** (R-16): si el p99 de AppendEntries supera un umbral durante N
    heartbeats, ceder el liderazgo (y en Bully, permitir que un nodo sano con mayor prioridad efectiva
    lo desafíe).
-2. **Control de admisión en booking** (R-23): semáforo de transacciones en vuelo con 503 + `Retry-After`
-   inmediato; el edge ya sabe reintentar con presupuesto.
+2. ~~Control de admisión~~ (R-23): **implementado en el ATAM v2** en el edge (ADR-0010). Pendiente:
+   repartir el límite si hubiera varias instancias de edge.
+2b. **Compactar el log de seat-lock** (R-26): instantáneas periódicas del estado de asientos y
+   truncado del log ya aplicado por la mayoría.
 3. **Slow start en el balanceador del edge** (R-21): rampa de peso para un upstream recién listo y no
    contar timeouts de los primeros segundos como fallos del breaker.
 4. Medir lo marcado **NO VERIFICADO**: coste de la replicación síncrona de billing (A/B async),
@@ -160,3 +172,20 @@ Tabla completa: [`03-analysis.md` §4](03-analysis.md#4-riesgos).
   `traceparent` se propaga, pero no hay recolector de spans.
 - Ejecutar la carga en un host Linux dedicado: Docker Desktop fue el cuello de botella por encima
   de 300 RPS y no permite separar la capacidad del sistema de la del entorno.
+
+## 8. ATAM v2 (2026-11-28): cierre del ciclo medir → cambiar → volver a medir
+
+| Riesgo | Antes (v1) | Táctica | Después (v2) | Evidencia |
+|---|---|---|---|---|
+| R-23 Sin control de admisión | 300 RPS: p95 837–2709 ms, 103–4268 errores; una vez sin recuperarse en > 4 min | Límite de concurrencia adaptativo (AIMD) con 503 inmediato | 300 RPS: p95 **293–299 ms**, p99 340–456 ms, **0 errores**, recuperación inmediata, 7–18 % rechazado rápido | `artifacts/load/saturation-*-admission-{off,on}-v{2,3}.json` |
+| R-16 Fallo gris | Observado de forma indirecta (CH-07) | Escenario dedicado CH-11 | Medido y reproducible: 3/3 FAIL de disponibilidad, seguridad intacta | `artifacts/chaos/CH-11-*.json` |
+| R-26 Log sin compactar (nuevo) | — | Hallazgo al medir R-23 | Documentado; mitigación operativa (backup + reinicio) | runbook §3, este informe §4.11 |
+| Cobertura (NO VERIFICADO en v1) | Sin medir | `vitest --coverage` + umbral en CI | Dominio 87–96 % de líneas; total 53.8 % (la infraestructura se valida con checkpoints) | `pnpm test:coverage`, `.github/workflows/ci.yml` |
+| Reproducibilidad (NO VERIFICADO en v1) | Sin verificar fuera de este equipo | CI en GitHub Actions: verify + stack completo + demo + invariantes | Ver estado del workflow en GitHub | `.github/workflows/ci.yml` |
+
+Se hicieron dos A/B válidos el mismo día, con datos recién reiniciados, el mismo calentamiento
+(50 RPS × 30 s) y los mismos escalones (50→100→200→300 RPS, 20 s cada uno); el segundo con el código
+final y el edge recreado antes de cada lado. La regresión completa posterior (F2–F8, CH-01..CH-10,
+demo, invariantes) quedó en PASS tras corregir dos hallazgos (señal de sobrecarga del limitador y
+espera de convergencia en la demo, ADR-0010).
+

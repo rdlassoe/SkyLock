@@ -69,6 +69,25 @@ con la siguiente petición (una sonda). Si se abre sin fallo real, revisar la ve
 `curl -X POST localhost:8474/reset` (Toxiproxy), `DELETE /internal/faults` en el servicio, `docker start`
 del contenedor, `docker update --cpus <NCPU> <contenedor>` para límites de CPU. Luego `pnpm invariants`.
 
+### 3.7 Reservas con 503 `BACKPRESSURE` (control de admisión, R-23)
+Es el comportamiento esperado por encima de la capacidad: el edge rechaza al instante lo que excede su
+límite adaptativo. Ver el límite actual: `curl localhost:8080/v1/edge/upstreams` → `admission`
+(`limit`, `inflight`, `ewmaMs`, `rejected`) o la tarjeta "Admisión" en el panel (Métricas). Para
+desactivarlo (A/B): `ADMISSION_ENABLED=false docker compose up -d --wait edge-proxy`.
+
+### 3.8 seat-lock lento con el uso: memoria alta y elecciones en cadena (R-26)
+Síntoma: cada `skylock-seatlock-N` ocupa cientos de MB o más (`docker stats`), `term` sube bajo carga
+y los logs muestran `lease lost`. Causa: el log replicado no se compacta. Procedimiento (borra los
+datos activos, **hacer siempre la copia antes**):
+
+```
+docker compose exec -T postgres sh -c 'pg_dumpall -U "$POSTGRES_USER"' > artifacts/backup/skylock-$(date +%Y%m%dT%H%M%S).sql
+tail -2 artifacts/backup/skylock-*.sql      # debe terminar en "PostgreSQL database cluster dump complete"
+docker compose down -v && docker compose up -d --build --wait && pnpm seed
+```
+
+Restaurar una copia: `docker compose exec -T postgres psql -U "$POSTGRES_USER" -d postgres < archivo.sql`.
+
 ## 4. Verificación completa
 
 | Qué | Comando | Duración aprox. |

@@ -1,5 +1,7 @@
 # SkyLock — Sistema distribuido de reservas en tiempo real
 
+[![CI](https://github.com/rdlassoe/SkyLock/actions/workflows/ci.yml/badge.svg)](https://github.com/rdlassoe/SkyLock/actions/workflows/ci.yml)
+
 Plataforma de laboratorio que demuestra, con pruebas y experimentos de caos medibles,
 exclusión mutua distribuida (Bully + quórum), gossip, 2PC con recovery y replicación
 activo-pasivo con failover de alias Docker. Evaluación arquitectónica con ATAM.
@@ -45,9 +47,26 @@ Operación: [docs/runbook.md](docs/runbook.md) · Exposición: [docs/demo-script
 | RNF-07 Gossip | < 3 s con 1 réplica caída | **264–838 ms** | ✅ |
 | RNF-08 Borde | ≥ 95 % éxito, amp < 1.5× con 30 % de errores | **96.3–99.0 %**, **1.36–1.44×** | ✅ |
 | RNF-09 Observabilidad | traceId en todo; reserva reconstruible | traceparent en cada salto; cascada 2PC en el panel | ✅ |
-| RNF-10 Reproducibilidad | up + seed + demo < 5 min | demo ≈ 10 s; `pnpm verify:stack` automatiza todo | ✅ (máquina limpia NO VERIFICADO) |
-| RNF-11 Mantenibilidad | `pnpm verify` verde | verde (lint, tipos estrictos, tests) | ✅ (cobertura ≥ 80 % NO MEDIDA) |
+| RNF-10 Reproducibilidad | up + seed + demo < 5 min | demo ≈ 10 s; `pnpm verify:stack` automatiza todo | ✅ (CI en GitHub Actions levanta el stack desde cero: ver insignia) |
+| RNF-11 Mantenibilidad | `pnpm verify` verde | verde (lint, tipos estrictos, 176 tests); cobertura **dominio 87–96 %**, total 53.8 % | ✅ dominio · total < 80 % (infraestructura validada con checkpoints) |
 | RNF-12 Seguridad básica | sin secretos, rate limit, token de caos, Zod | ✅ (`.env` fuera del repo; 429 con Retry-After; 401/403 en caos) | ✅ |
+
+## ATAM v2 — cierre del ciclo (2026-11-28) ✅
+
+Segunda iteración del ATAM: cada riesgo abierto se midió, se atacó y se volvió a medir
+([informe §8](docs/atam/05-atam-report.md), [ADR-0010](docs/adr/0010-control-admision-fallo-gris.md)).
+
+| Mejora | Resultado medido |
+|---|---|
+| **Control de admisión adaptativo** en el edge (R-23): AIMD guiado por latencia, 503 + `Retry-After` inmediato | A/B final a 300 RPS: sin control **4268 errores**, p95 2709 ms y sin recuperarse solo en > 4 min; con control **0 errores**, p95 **299 ms**, recuperación inmediata, 18 % rechazado rápido |
+| **CH-11 — fallo gris del líder** (R-16) | 3/3 FAIL de disponibilidad (éxito 83.5–87.8 %, p95 ×8); el líder lento **no se reemplaza**; seguridad intacta. Riesgo abierto, ahora medido |
+| **R-26 (nuevo): log de seat-lock sin compactar** | tras ~300 000 entradas, ~1 GB por réplica y elecciones en cadena bajo carga. Mitigación operativa: backup + reinicio (runbook) |
+| **CI en GitHub Actions** | `pnpm verify` + cobertura + stack completo con demo e invariantes en cada push |
+| **Cobertura medida** | dominio 87–96 % de líneas (umbral 85 % en CI); total 53.8 % |
+| **Panel** | interfaz interactiva: simulador de competencia, diagrama vivo del clúster, gráficas con objetivos, límite de admisión en Métricas |
+
+`pnpm chaos:run CH-11` reproduce el fallo gris; `ADMISSION_ENABLED=false` desactiva el control de
+admisión para repetir el A/B.
 
 ## Fase 10 — Carga y endurecimiento ✅
 
@@ -60,7 +79,7 @@ medidos antes/después ([03-analysis](docs/atam/03-analysis.md), [ADR-0009](docs
 | Caché DNS de c-ares (TTL 600 s) ⇒ IP vieja tras recrear contenedores | booking "sin líder" indefinidamente | ve al nuevo líder en ≈ 4 s |
 | Arranque en frío ⇒ 504 ⇒ circuito abierto | 12.3 % de fallos | 0.03 % (pool pre-calentado) |
 | Log de fases con `synchronous_commit=off` (A/B) | p95 236 ms | 263 ms ⇒ **sin ganancia: rechazado** |
-| Saturación (escalones) | — | sano a 100 RPS; ≈ 200 RPS es el codo; a 300 RPS colapsa (sin control de admisión, R-23) |
+| Saturación (escalones) | sano a 100 RPS; ≈ 200 RPS es el codo; a 300 RPS colapsa (R-23) | ATAM v2: control de admisión ⇒ a 300 RPS p95 293–299 ms y 0 errores (ver abajo) |
 | Circuito abierto 5 s tras un corte breve (regresión final) | CH-04: escrituras en 8.3 s | `CB_OPEN_MS` 2500: 2.5–5.4 s |
 | Umbral del breaker en 50 % = fallo parcial de CH-06 | CH-06: 66 % de éxito | tasa 0.7: 100 % (CH-09 sigue abriendo) |
 | Lease 500 ms perdido bajo ráfaga (R-24) | F4→F5: 2/4 FAIL | lease 900 ms: 3/3 PASS; elección 2.05–2.45 s |
@@ -77,7 +96,7 @@ Después: CH-07 4/4 y **0 de 383** incoherencias en auditoría completa. Detalle
 ## Fase 9 — ATAM, demo y operación ✅
 
 [docs/atam/](docs/atam/): árbol de utilidad, **24 escenarios**, análisis (sensibilidad, 9 tradeoffs,
-riesgos R-01..R-23, no-riesgos, tácticas SEI), matriz de tradeoffs, informe y
+riesgos R-01..R-26, no-riesgos, tácticas SEI), matriz de tradeoffs, informe y
 [matriz de evidencia](docs/atam/06-evidence/README.md). `pnpm seed`, `pnpm demo`, `pnpm invariants`,
 runbook y guion de 5 minutos. F9 cerró **R-15** (el circuito de booking abría por azar: volumen mínimo
 20 ⇒ 50; simulación 6.4 % ⇒ 0.29 % de aperturas falsas) y el cierre de 5 s por SSE abiertos.
