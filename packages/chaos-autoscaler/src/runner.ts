@@ -22,7 +22,8 @@ export type ScenarioId =
   | 'CH-07'
   | 'CH-08'
   | 'CH-09'
-  | 'CH-10';
+  | 'CH-10'
+  | 'CH-11';
 
 /** Aserción declarativa: el veredicto NO se decide "mirando" (RF-CHAOS-03). */
 export interface Assertion {

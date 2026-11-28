@@ -112,7 +112,7 @@ async function main(): Promise<void> {
       '/v1/metrics/summary',
       (j) => typeof (j as { reservations?: { count: unknown } }).reservations?.count === 'number',
     ],
-    ['scenarios', '/v1/chaos/scenarios', (j) => Array.isArray(j) && j.length === 10],
+    ['scenarios', '/v1/chaos/scenarios', (j) => Array.isArray(j) && j.length === 11], // CH-01..CH-11 (CH-11 añadido en el ATAM v2),
     ['seats', `/v1/events/${eventId}/seats`, (j) => (j as { seats: unknown[] }).seats?.length === 30],
     ['pricing', `/v1/events/${eventId}/pricing`, (j) => ((j as { zones: unknown[] }).zones?.length ?? 0) === 1],
   ];

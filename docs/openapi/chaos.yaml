@@ -3,7 +3,7 @@ info:
   title: SkyLock chaos-autoscaler
   version: 0.1.0
   description: |
-    Orquestador de resiliencia: escenarios CH-01..CH-10 con aserciones declarativas y
+    Orquestador de resiliencia: escenarios CH-01..CH-11 con aserciones declarativas y
     veredicto, self-heal por reconciliación (Docker SDK), failover-controller de billing y
     reconciliador del alias `seat-lock-leader`. Ver ADR-0006 y ADR-0007.
 servers:
@@ -18,7 +18,7 @@ paths:
     get:
       tags: [chaos]
       operationId: listScenarios
-      summary: Catálogo de escenarios CH-01..CH-10 con sus aserciones.
+      summary: Catálogo de escenarios CH-01..CH-11 con sus aserciones.
       responses:
         '200':
           description: Catálogo.
@@ -196,7 +196,7 @@ components:
   schemas:
     ScenarioId:
       type: string
-      enum: [CH-01, CH-02, CH-03, CH-04, CH-05, CH-06, CH-07, CH-08, CH-09, CH-10]
+      enum: [CH-01, CH-02, CH-03, CH-04, CH-05, CH-06, CH-07, CH-08, CH-09, CH-10, CH-11]
     Assertion:
       type: object
       required: [id, description, metric, op, threshold]

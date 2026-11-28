@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const CHAOS = process.env.CHAOS_URL ?? 'http://localhost:7500';
 const TOKEN = process.env.CHAOS_TOKEN ?? 'change-me';
-const ALL = ['CH-01', 'CH-02', 'CH-03', 'CH-04', 'CH-05', 'CH-06', 'CH-07', 'CH-08', 'CH-09', 'CH-10'];
+const ALL = ['CH-01', 'CH-02', 'CH-03', 'CH-04', 'CH-05', 'CH-06', 'CH-07', 'CH-08', 'CH-09', 'CH-10', 'CH-11'];
 
 interface AssertionResult {
   id: string;

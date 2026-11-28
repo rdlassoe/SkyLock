@@ -14,7 +14,7 @@ import { buildScenarios } from './scenarios.js';
 export const VERSION = '0.7.0';
 
 const runBody = z.object({
-  scenario: z.enum(['CH-01', 'CH-02', 'CH-03', 'CH-04', 'CH-05', 'CH-06', 'CH-07', 'CH-08', 'CH-09', 'CH-10']),
+  scenario: z.enum(['CH-01', 'CH-02', 'CH-03', 'CH-04', 'CH-05', 'CH-06', 'CH-07', 'CH-08', 'CH-09', 'CH-10', 'CH-11']),
   params: z.record(z.unknown()).default({}),
 });
 const expParams = z.object({ experimentId: z.string().uuid() });

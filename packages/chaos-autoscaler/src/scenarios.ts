@@ -120,7 +120,7 @@ const edgeBookingRequests = (ctx: ScenarioContext) =>
 const edgeCircuit = (ctx: ScenarioContext, upstream: string) =>
   ctx.probes.edgeMetric('circuit_state', (l) => l.includes(`upstream="${upstream}"`));
 
-// ── Catálogo CH-01..CH-10 (§6.6) ─────────────────────────────────────────────
+// ── Catálogo CH-01..CH-11 (§6.6; CH-11 añadido tras el ATAM, R-16) ─────────────────────────────────────────────
 
 export function buildScenarios(): Map<ScenarioId, Scenario> {
   const list: Scenario[] = [
@@ -838,6 +838,86 @@ export function buildScenarios(): Map<ScenarioId, Scenario> {
         ctx.emit('healed', {});
         ctx.measure('seatHealMs', (await waitSeatHealthy(ctx, 15_000)) ?? Number.NaN);
         ctx.measure('pricingHealMs', (await ctx.waitFor(async () => pricingConverged(ctx), 10_000, 100)) ?? Number.NaN);
+        ctx.measure('invariantViolations', await ctx.probes.seatInvariantViolations());
+      },
+    },
+    {
+      id: 'CH-11',
+      name: 'Fallo gris del líder de asientos',
+      description:
+        'El líder sigue vivo pero sus enlaces con los seguidores van 300 ms más lentos: mantiene el lease y nadie lo reemplaza (R-16).',
+      risk: 'medium',
+      destructive: true,
+      durationMs: 30_000,
+      implementation: 'Toxiproxy: latency 300 ms en sl-L-* (respuestas de los seguidores al líder)',
+      assertions: [
+        {
+          id: 'no_split',
+          description: 'Líderes en el MISMO término',
+          metric: 'maxSimultaneousLeaders',
+          op: '<=',
+          threshold: 1,
+        },
+        {
+          id: 'available',
+          description: 'Éxito de reservas durante el fallo gris',
+          metric: 'successRateDuring',
+          op: '>=',
+          threshold: 0.9,
+        },
+        {
+          id: 'recovered',
+          description: 'Latencia p95 de nuevo < 1 s tras retirar el fallo',
+          metric: 'p95AfterMs',
+          op: '<',
+          threshold: 1000,
+          unit: 'ms',
+        },
+        {
+          id: 'invariants',
+          description: 'Violaciones de invariantes',
+          metric: 'invariantViolations',
+          op: '==',
+          threshold: 0,
+        },
+      ],
+      run: async (ctx) => {
+        const { eventId, seats } = await ctx.seedEvent(30);
+        const leader = await ctx.probes.seatLeader();
+        if (!leader) throw new Error('no agreed seat-lock leader');
+        const L = String(leader.nodeId);
+        const peers = ids(ctx.topo.seatLock).filter((x) => x !== L);
+        const p95Of = (from: number, to: number): number => {
+          const ms = ctx.load.samples
+            .filter((s) => s.ok && s.startedAt >= from && s.startedAt < to)
+            .map((s) => s.ms)
+            .sort((a, b) => a - b);
+          return ms.length ? Math.round(ms[Math.min(ms.length - 1, Math.floor(ms.length * 0.95))] ?? 0) : Number.NaN;
+        };
+        ctx.load.start(eventId, seats, 8);
+        const tBase = ctx.clock.now();
+        await ctx.clock.sleep(5000);
+        const tFault = ctx.clock.now();
+        for (const p of peers) await ctx.toxi.addToxic(`sl-${L}-${p}`, 'ch11-gray', 'latency', { latency: 300 });
+        ctx.onRollback(async () => {
+          for (const p of peers) await ctx.toxi.removeToxic(`sl-${L}-${p}`, 'ch11-gray');
+        });
+        ctx.emit('gray_failure_injected', { leader: leader.nodeId, term: leader.term, latencyMs: 300 });
+        const leadersSeen = await maxLeadersDuring(ctx, 12_000, 200);
+        const during = await ctx.probes.seatLeader();
+        const tHeal = ctx.clock.now();
+        for (const p of peers) await ctx.toxi.removeToxic(`sl-${L}-${p}`, 'ch11-gray');
+        ctx.emit('gray_failure_removed', { leaderDuring: during?.nodeId ?? null });
+        await ctx.clock.sleep(6000);
+        const tEnd = ctx.clock.now();
+        await ctx.load.stop();
+        ctx.measure('maxSimultaneousLeaders', leadersSeen.sameTerm);
+        // R-16 (informativo): 0 = el líder lento NO fue reemplazado, el riesgo sigue abierto.
+        ctx.measure('leaderReplaced', during && during.nodeId !== leader.nodeId ? 1 : 0);
+        ctx.measure('successRateDuring', ctx.load.successRate(tFault, tHeal));
+        ctx.measure('p95BeforeMs', p95Of(tBase, tFault));
+        ctx.measure('p95DuringMs', p95Of(tFault, tHeal));
+        ctx.measure('p95AfterMs', p95Of(tHeal + 2000, tEnd));
         ctx.measure('invariantViolations', await ctx.probes.seatInvariantViolations());
       },
     },
