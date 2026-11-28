@@ -300,30 +300,50 @@ async function main(): Promise<void> {
     ),
   );
   const seatViol = inv.reduce((s, r) => s + (r?.json.violations ?? 0), 0);
-  const prim = await billingPrimary();
-  const ledger = (
-    await http<{
-      capturedCents: number;
-      transactionsCents: number;
-      receiptsCents: number;
-      duplicateTxIds: number;
-      capturedTxIds: string[];
-    }>('GET', `http://localhost:${BILLING[prim?.id ?? 1]?.port}/v1/audit/ledger`, undefined, {}, 5000)
-  ).json;
-  const committed = (
-    await http<{ committed: { txId: string }[] }>('GET', `${BOOKING}/v1/audit/summary?eventId=${eventId}`)
-  ).json.committed;
-  const captured = new Set(ledger.capturedTxIds);
-  const notCaptured = committed.filter((c) => !captured.has(c.txId)).length;
-  const soldAll = (
-    await http<{ seats: { status: string }[] }>('GET', `${EDGE}/v1/events/${eventId}/seats`)
-  ).json.seats.filter((s) => s.status === 'SOLD').length;
+  // Tras el failover el recovery de booking puede tardar unos segundos en cerrar las transacciones
+  // que quedaron a medias (COMMITTING): se espera a que el estado converja (hasta 15 s) antes de
+  // comparar, y se registra cuánto tardó. Si no converge, la comparación falla con los últimos datos.
+  const snapshot = async () => {
+    const prim = await billingPrimary();
+    const ledger = (
+      await http<{
+        capturedCents: number;
+        transactionsCents: number;
+        receiptsCents: number;
+        duplicateTxIds: number;
+        capturedTxIds: string[];
+      }>('GET', `http://localhost:${BILLING[prim?.id ?? 1]?.port}/v1/audit/ledger`, undefined, {}, 5000)
+    ).json;
+    const committed = (
+      await http<{ committed: { txId: string }[] }>('GET', `${BOOKING}/v1/audit/summary?eventId=${eventId}`)
+    ).json.committed;
+    const captured = new Set(ledger.capturedTxIds);
+    const notCaptured = committed.filter((c) => !captured.has(c.txId)).length;
+    const soldAll = (
+      await http<{ seats: { status: string }[] }>('GET', `${EDGE}/v1/events/${eventId}/seats`)
+    ).json.seats.filter((s) => s.status === 'SOLD').length;
+    return { ledger, committed, notCaptured, soldAll };
+  };
+  const tSettle = performance.now();
+  const settled = await waitFor(
+    '2PC convergido (COMMITTED = SOLD, todo cobrado)',
+    async () => {
+      const x = await snapshot();
+      return x.committed.length === x.soldAll && x.notCaptured === 0 ? x : null;
+    },
+    15_000,
+    500,
+  ).catch(() => null);
+  const { ledger, committed, notCaptured, soldAll } = settled?.value ?? (await snapshot());
+  const settleMs = Math.round(performance.now() - tSettle);
+  console.log(`   2PC convergido en ${settleMs} ms (recovery de transacciones a medias tras el failover)`);
   cp.evidence.invariants = {
     seatViol,
     ledger: { ...ledger, capturedTxIds: ledger.capturedTxIds.length },
     committed: committed.length,
     soldAll,
     notCaptured,
+    settleMs,
   };
   cp.check('INV-SEATS', 'violaciones de invariantes en seat-lock', seatViol, '0', seatViol === 0);
   cp.check(
