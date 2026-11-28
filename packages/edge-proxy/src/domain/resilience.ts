@@ -185,6 +185,82 @@ export class RateLimiter {
   }
 }
 
+// ── Control de admisión (R-23) ───────────────────────────────────────────────
+
+export interface AdmissionConfig {
+  /** Concurrencia inicial permitida (peticiones en vuelo). */
+  initial: number;
+  min: number;
+  max: number;
+  /** Latencia objetivo: si la EWMA la supera, el límite baja (multiplicativo). */
+  targetMs: number;
+  /** Factor de reducción (0..1) aplicado como mucho una vez por `cooldownMs`. */
+  decrease: number;
+  cooldownMs: number;
+  /** Peso de la EWMA de latencia (0..1]. */
+  alpha: number;
+}
+
+/**
+ * Límite de concurrencia adaptativo AIMD guiado por latencia (R-23: sin control de admisión el
+ * sistema colapsaba a 300 RPS). Por cada éxito con EWMA ≤ objetivo el límite crece +1/límite
+ * (≈ +1 por "ventana"); si la EWMA supera el objetivo o la petición vence su deadline, se multiplica por
+ * `decrease`, con enfriamiento para no desplomarse por una sola ráfaga. Lo que excede el límite se
+ * rechaza al instante con 503 + Retry-After: mejor rechazar barato que encolar hasta el timeout.
+ */
+export class AdaptiveLimiter {
+  private limitValue: number;
+  private inflightCount = 0;
+  private ewma: number | null = null;
+  private lastDecrease = Number.NEGATIVE_INFINITY;
+  private rejectedCount = 0;
+
+  constructor(
+    private readonly cfg: AdmissionConfig,
+    private readonly clock: Clock,
+  ) {
+    this.limitValue = Math.min(cfg.max, Math.max(cfg.min, cfg.initial));
+  }
+
+  tryAcquire(): boolean {
+    if (this.inflightCount >= Math.floor(this.limitValue)) {
+      this.rejectedCount++;
+      return false;
+    }
+    this.inflightCount++;
+    return true;
+  }
+
+  /** `timedOut` = la petición venció su deadline (señal de sobrecarga; un 5xx rápido NO lo es). */
+  release(latencyMs: number, timedOut: boolean): void {
+    this.inflightCount = Math.max(0, this.inflightCount - 1);
+    this.ewma = this.ewma === null ? latencyMs : this.ewma + this.cfg.alpha * (latencyMs - this.ewma);
+    const now = this.clock.monotonicMs();
+    if (timedOut || this.ewma > this.cfg.targetMs) {
+      if (now - this.lastDecrease >= this.cfg.cooldownMs) {
+        this.limitValue = Math.max(this.cfg.min, this.limitValue * this.cfg.decrease);
+        this.lastDecrease = now;
+      }
+    } else {
+      this.limitValue = Math.min(this.cfg.max, this.limitValue + 1 / this.limitValue);
+    }
+  }
+
+  /** Retry-After sugerido al rechazar: el objetivo de latencia (tiempo típico en liberar hueco). */
+  retryAfterMs(): number {
+    return Math.max(100, Math.round(this.cfg.targetMs));
+  }
+
+  snapshot(): { limit: number; inflight: number; ewmaMs: number | null; rejected: number } {
+    return {
+      limit: Math.round(this.limitValue * 10) / 10,
+      inflight: this.inflightCount,
+      ewmaMs: this.ewma === null ? null : Math.round(this.ewma),
+      rejected: this.rejectedCount,
+    };
+  }
+}
+
 // ── Balanceo (RF-EDGE-01) ────────────────────────────────────────────────────
 
 export type Strategy = 'round_robin' | 'least_connections' | 'p2c';

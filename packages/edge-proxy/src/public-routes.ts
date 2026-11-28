@@ -3,7 +3,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { EdgeConfig } from './config.js';
 import type { Forwarder, UpstreamNode, UpstreamResponse } from './domain/forwarder.js';
-import { RateLimiter } from './domain/resilience.js';
+import { RateLimiter, type AdaptiveLimiter } from './domain/resilience.js';
 import type { EdgeMetrics } from './metrics.js';
 
 const eventParams = z.object({ eventId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/) });
@@ -21,7 +21,13 @@ const RATE_EXEMPT = [
   '/v1/metrics/',
 ];
 
-export function registerPublicRoutes(kit: ServiceKit, config: EdgeConfig, fw: Forwarder, metrics: EdgeMetrics): void {
+export function registerPublicRoutes(
+  kit: ServiceKit,
+  config: EdgeConfig,
+  fw: Forwarder,
+  metrics: EdgeMetrics,
+  admission: AdaptiveLimiter | null = null,
+): void {
   const { app, clock } = kit;
   const byIp = new RateLimiter(config.RATE_LIMIT_IP_RPS, config.RATE_LIMIT_IP_BURST, clock);
   const byUser = new RateLimiter(config.RATE_LIMIT_RPS, config.RATE_LIMIT_BURST, clock);
@@ -123,14 +129,40 @@ export function registerPublicRoutes(kit: ServiceKit, config: EdgeConfig, fw: Fo
         detail: 'Idempotency-Key header (8..128 chars) is required',
       });
     }
-    const r = await forward(
-      'booking',
-      'POST /v1/reservations',
-      true,
-      config.DEADLINE_RESERVATION_MS,
-      invoke(request, 'POST', '/v1/reservations', request.body, { [HEADER.idempotencyKey]: key }),
-    );
-    return pass(reply, r);
+    // R-23: rechazo barato y temprano si el sistema ya está en su límite de concurrencia.
+    if (admission && !admission.tryAcquire()) {
+      metrics.admissionRejected.inc();
+      throw new ProblemError({
+        status: 503,
+        code: 'BACKPRESSURE',
+        detail: 'Reservation capacity exhausted, retry later',
+        retryAfterMs: admission.retryAfterMs(),
+      });
+    }
+    const t0 = clock.monotonicMs();
+    // Señal de sobrecarga = latencia (EWMA) o vencimiento del deadline. Un 5xx RÁPIDO no es
+    // sobrecarga (hallazgo de la regresión: contarlo hundía el límite con los errores inyectados de F6
+    // y el éxito de RNF-08 caía al 77.7 %).
+    let timedOut = false;
+    try {
+      const r = await forward(
+        'booking',
+        'POST /v1/reservations',
+        true,
+        config.DEADLINE_RESERVATION_MS,
+        invoke(request, 'POST', '/v1/reservations', request.body, { [HEADER.idempotencyKey]: key }),
+      );
+      timedOut = r.response.status === 504;
+      return pass(reply, r);
+    } catch (err) {
+      timedOut = !(err instanceof ProblemError) || err.status === 504;
+      throw err;
+    } finally {
+      if (admission) {
+        admission.release(clock.monotonicMs() - t0, timedOut);
+        metrics.admissionLimit.set(admission.snapshot().limit);
+      }
+    }
   });
 
   app.get('/v1/reservations/:txId', async (request, reply) => {
@@ -214,6 +246,7 @@ export function registerPublicRoutes(kit: ServiceKit, config: EdgeConfig, fw: Fo
   registerSseRoute(app, '/v1/stream', kit.events);
   app.get('/v1/edge/upstreams', async () => ({
     retryBudgetTokens: Math.round(fw.budget.available() * 100) / 100,
+    admission: admission?.snapshot() ?? null,
     upstreams: fw.snapshot(),
   }));
 }

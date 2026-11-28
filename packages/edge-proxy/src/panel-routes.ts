@@ -2,6 +2,7 @@ import { ProblemError, signJwt, type ServiceKit } from '@skylock/shared';
 import { randomUUID } from 'node:crypto';
 import type { EdgeConfig } from './config.js';
 import type { Forwarder } from './domain/forwarder.js';
+import type { AdaptiveLimiter } from './domain/resilience.js';
 
 interface MetricJson {
   name: string;
@@ -34,7 +35,12 @@ export function quantileFromBuckets(buckets: { le: number; count: number }[], q:
  * Endpoints de apoyo al panel de operaciones (F8). Todo sale de datos reales:
  * el registro de métricas del propio edge y las APIs de auditoría de los servicios.
  */
-export function registerPanelRoutes(kit: ServiceKit, config: EdgeConfig, fw: Forwarder): void {
+export function registerPanelRoutes(
+  kit: ServiceKit,
+  config: EdgeConfig,
+  fw: Forwarder,
+  admission: AdaptiveLimiter | null = null,
+): void {
   const { app } = kit;
 
   app.get('/v1/metrics/summary', async () => {
@@ -99,6 +105,7 @@ export function registerPanelRoutes(kit: ServiceKit, config: EdgeConfig, fw: For
       invariantViolations: audits.every((a) => a === null) ? null : audits.reduce<number>((s, a) => s + (a ?? 0), 0),
       bookingIndoubt: booking ? (booking.byState.UNKNOWN ?? 0) : null,
       bookingByState: booking?.byState ?? null,
+      admission: admission ? { ...admission.snapshot(), enabled: true } : { enabled: false },
     };
   });
 

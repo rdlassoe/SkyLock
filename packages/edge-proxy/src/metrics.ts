@@ -14,6 +14,16 @@ export function createEdgeMetrics(registry: Registry) {
       labelNames: ['key_type'] as const,
       registers: [registry],
     }),
+    admissionRejected: new Counter({
+      name: 'edge_admission_rejected_total',
+      help: 'Reservas rechazadas por el control de admisión (503 BACKPRESSURE, R-23)',
+      registers: [registry],
+    }),
+    admissionLimit: new Gauge({
+      name: 'edge_admission_limit',
+      help: 'Límite de concurrencia adaptativo actual de reservas',
+      registers: [registry],
+    }),
     clientRequests: new Counter({
       name: 'edge_client_requests_total',
       help: 'Peticiones de cliente reenviadas (denominador de la amplificación)',

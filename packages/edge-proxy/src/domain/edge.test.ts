@@ -1,7 +1,7 @@
 import { FakeClock, ProblemError, seededRng } from '@skylock/shared';
 import { describe, expect, it } from 'vitest';
 import { Forwarder, type ForwardConfig, type UpstreamNode, type UpstreamResponse } from './forwarder.js';
-import { Balancer, CircuitBreaker, RateLimiter, RetryBudget } from './resilience.js';
+import { AdaptiveLimiter, Balancer, CircuitBreaker, RateLimiter, RetryBudget } from './resilience.js';
 
 const cfg = (over: Partial<ForwardConfig> = {}): ForwardConfig => ({
   strategy: 'p2c',
@@ -372,5 +372,73 @@ describe('volumen mínimo del circuit breaker (hallazgo F9 / R-15)', () => {
 
   it('con 50 (valor por defecto) las aperturas falsas caen por debajo del 1 %', () => {
     expect(falseOpenRate(50)).toBeLessThan(0.01);
+  });
+});
+
+describe('control de admisión adaptativo (R-23)', () => {
+  const admissionCfg = {
+    initial: 10,
+    min: 2,
+    max: 50,
+    targetMs: 300,
+    decrease: 0.5,
+    cooldownMs: 100,
+    alpha: 1, // sin suavizado: cada muestra fija la EWMA (test determinista)
+  };
+
+  it('rechaza lo que excede el límite y vuelve a admitir al liberar', () => {
+    const lim = new AdaptiveLimiter(admissionCfg, new FakeClock());
+    for (let i = 0; i < 10; i++) expect(lim.tryAcquire()).toBe(true);
+    expect(lim.tryAcquire()).toBe(false);
+    expect(lim.snapshot().rejected).toBe(1);
+    lim.release(50, false);
+    expect(lim.tryAcquire()).toBe(true);
+  });
+
+  it('crece de forma aditiva con latencia sana y nunca supera el máximo', () => {
+    const lim = new AdaptiveLimiter(admissionCfg, new FakeClock());
+    for (let i = 0; i < 5000; i++) {
+      lim.tryAcquire();
+      lim.release(100, false);
+    }
+    expect(lim.snapshot().limit).toBe(50);
+  });
+
+  it('reduce multiplicativamente con latencia alta o timeouts, como mucho una vez por cooldown', async () => {
+    const clock = new FakeClock();
+    const lim = new AdaptiveLimiter(admissionCfg, clock);
+    lim.tryAcquire();
+    lim.release(900, false); // EWMA > objetivo ⇒ 10 × 0.5
+    expect(lim.snapshot().limit).toBe(5);
+    lim.tryAcquire();
+    lim.release(900, false); // dentro del cooldown: no vuelve a bajar
+    expect(lim.snapshot().limit).toBe(5);
+    await clock.advance(100);
+    lim.tryAcquire();
+    lim.release(10, true); // un timeout también es señal de sobrecarga
+    expect(lim.snapshot().limit).toBe(2.5);
+    await clock.advance(100);
+    lim.tryAcquire();
+    lim.release(900, false);
+    expect(lim.snapshot().limit).toBe(2); // acotado por el mínimo
+  });
+
+  it('bajo sobrecarga sostenida acota los admitidos en vuelo (el resto recibe 503 al instante)', async () => {
+    const clock = new FakeClock();
+    const lim = new AdaptiveLimiter(admissionCfg, clock);
+    let admitted = 0;
+    let rejected = 0;
+    for (let tick = 0; tick < 50; tick++) {
+      // 20 llegadas por tick contra un sistema lento (800 ms) que libera 2 por tick.
+      for (let i = 0; i < 20; i++) {
+        if (lim.tryAcquire()) admitted++;
+        else rejected++;
+      }
+      await clock.advance(100);
+      for (let i = 0; i < 2 && lim.snapshot().inflight > 0; i++) lim.release(800, false);
+    }
+    expect(lim.snapshot().limit).toBe(2);
+    expect(lim.snapshot().inflight).toBeLessThanOrEqual(10);
+    expect(rejected).toBeGreaterThan(admitted * 5);
   });
 });

@@ -143,6 +143,8 @@ export interface MetricsSummary {
   retryBudgetTokens: number;
   invariantViolations: number | null;
   bookingIndoubt: number | null;
+  /** Control de admisión de reservas (R-23). */
+  admission?: { enabled: boolean; limit?: number; inflight?: number; ewmaMs?: number | null; rejected?: number };
 }
 
 export interface Assertion {

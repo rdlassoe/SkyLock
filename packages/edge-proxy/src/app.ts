@@ -1,6 +1,7 @@
 import { CIRCUIT_STATE_VALUE, createService, type ServiceKit } from '@skylock/shared';
 import type { EdgeConfig } from './config.js';
 import { Forwarder } from './domain/forwarder.js';
+import { AdaptiveLimiter } from './domain/resilience.js';
 import { clusterAggregate } from './infra/cluster.js';
 import { SseAggregator } from './infra/sse-aggregator.js';
 import { createEdgeMetrics } from './metrics.js';
@@ -66,9 +67,25 @@ export function buildEdge(config: EdgeConfig): ServiceKit & { forwarder: Forward
     return { ok: n?.ready !== false, detail: n?.ready === null ? 'not probed yet' : n?.ready ? 'ready' : 'not ready' };
   });
 
-  registerPublicRoutes(kit, config, fw, metrics);
+  // R-23: control de admisión adaptativo de las reservas (null = desactivado, A/B con ADMISSION_ENABLED).
+  const admission = config.ADMISSION_ENABLED
+    ? new AdaptiveLimiter(
+        {
+          initial: config.ADMISSION_INITIAL,
+          min: config.ADMISSION_MIN,
+          max: config.ADMISSION_MAX,
+          targetMs: config.ADMISSION_TARGET_MS,
+          decrease: config.ADMISSION_DECREASE,
+          cooldownMs: config.ADMISSION_COOLDOWN_MS,
+          alpha: 0.1,
+        },
+        kit.clock,
+      )
+    : null;
+
+  registerPublicRoutes(kit, config, fw, metrics, admission);
   registerChaosProxy(kit, config, metrics);
-  registerPanelRoutes(kit, config, fw);
+  registerPanelRoutes(kit, config, fw, admission);
   kit.app.get('/v1/cluster', async () => clusterAggregate(kit.http, config, fw, kit.clock.now()));
 
   // RF-EDGE-09: health checks activos (y detección del líder de seat-lock) cada HEALTH_CHECK_INTERVAL_MS.

@@ -54,6 +54,17 @@ export const edgeConfigSchema = baseConfigSchema
     DEADLINE_RESERVATION_MS: envInt(4000, 100, 120_000),
     DEADLINE_READ_MS: envInt(800, 50, 60_000),
     CHAOS_PROXY_TIMEOUT_MS: envInt(10_000, 100, 120_000),
+    /**
+     * Control de admisión adaptativo de POST /v1/reservations (R-23, ADR-0010). Objetivo 300 ms:
+     * por debajo del RNF-02 (p95 < 400 ms) para dejar margen a la cola.
+     */
+    ADMISSION_ENABLED: envBool(true),
+    ADMISSION_INITIAL: envInt(40, 1, 10_000),
+    ADMISSION_MIN: envInt(8, 1, 10_000),
+    ADMISSION_MAX: envInt(80, 1, 100_000),
+    ADMISSION_TARGET_MS: envInt(300, 10, 60_000),
+    ADMISSION_DECREASE: envNumber(0.8, 0.1, 0.99),
+    ADMISSION_COOLDOWN_MS: envInt(200, 0, 60_000),
     RATE_LIMIT_RPS: envNumber(20, 0.1, 100_000),
     RATE_LIMIT_BURST: envInt(40, 1, 1_000_000),
   })

@@ -127,6 +127,17 @@ export function MetricsView() {
           <Stat label="Circuitos abiertos" value={d?.circuitsOpen ?? '—'} tone={d?.circuitsOpen ? 'warn' : 'ok'} />
           <Stat label="Nodos expulsados" value={d?.ejected ?? '—'} tone={d?.ejected ? 'warn' : 'ok'} />
           <Stat
+            label="Admisión (R-23)"
+            icon={<Icon name="shield" />}
+            value={d?.admission?.enabled ? <AnimatedNumber value={d.admission.limit ?? null} format={fmt1} /> : 'off'}
+            hint={
+              d?.admission?.enabled
+                ? `límite en vuelo · ${d.admission.inflight ?? 0} ahora · ${d.admission.rejected ?? 0} rechazadas (503)`
+                : 'control de admisión desactivado'
+            }
+            tone={d?.admission?.rejected ? 'warn' : undefined}
+          />
+          <Stat
             label="Retry budget"
             value={<AnimatedNumber value={d?.retryBudgetTokens ?? null} format={fmt1} />}
             hint={`agotado ${d?.retriesBudgetExhausted ?? 0} veces`}

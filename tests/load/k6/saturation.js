@@ -12,6 +12,9 @@ const STEP_S = Number(__ENV.STEP_S || 30);
 const latency = new Trend('sk_step_ms', true);
 const fails = new Counter('sk_step_fail');
 const oks = new Counter('sk_step_ok');
+// 503 BACKPRESSURE del control de admisión (R-23): rechazo controlado, no fallo del sistema.
+const shed = new Counter('sk_step_shed');
+const okLatency = new Trend('sk_step_ok_ms', true);
 // Asientos disjuntos por escalón: el escalón k empieza tras todos los asientos de los anteriores.
 const OFFSET = Object.fromEntries(
   STEPS.map((r, k) => [String(r), STEPS.slice(0, k).reduce((s, x) => s + x * STEP_S * 1.1, 0)]),
@@ -40,6 +43,8 @@ export const options = {
       [`sk_step_ms{step:${r}}`, ['p(95)>=0']],
       [`sk_step_fail{step:${r}}`, ['count>=0']],
       [`sk_step_ok{step:${r}}`, ['count>=0']],
+      [`sk_step_shed{step:${r}}`, ['count>=0']],
+      [`sk_step_ok_ms{step:${r}}`, ['p(95)>=0']],
     ]),
   ),
   summaryTrendStats: ['avg', 'med', 'p(95)', 'p(99)', 'max'],
@@ -65,7 +70,10 @@ export default function (d) {
     timeout: '10s',
   });
   latency.add(r.timings.duration, { step });
-  if (r.status === 201) oks.add(1, { step });
+  if (r.status === 201) {
+    oks.add(1, { step });
+    okLatency.add(r.timings.duration, { step });
+  } else if (r.status === 503 && String(r.body).includes('Reservation capacity exhausted')) shed.add(1, { step });
   else fails.add(1, { step, status: String(r.status) });
   check(r, { 'reserva 201': (x) => x.status === 201 });
 }
