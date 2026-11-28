@@ -181,7 +181,7 @@ Tabla completa: [`03-analysis.md` §4](03-analysis.md#4-riesgos).
 | R-16 Fallo gris | Observado de forma indirecta (CH-07) | Escenario dedicado CH-11 | Medido y reproducible: 3/3 FAIL de disponibilidad, seguridad intacta | `artifacts/chaos/CH-11-*.json` |
 | R-26 Log sin compactar (nuevo) | — | Hallazgo al medir R-23 | Documentado; mitigación operativa (backup + reinicio) | runbook §3, este informe §4.11 |
 | Cobertura (NO VERIFICADO en v1) | Sin medir | `vitest --coverage` + umbral en CI | Dominio 87–96 % de líneas; total 53.8 % (la infraestructura se valida con checkpoints) | `pnpm test:coverage`, `.github/workflows/ci.yml` |
-| Reproducibilidad (NO VERIFICADO en v1) | Sin verificar fuera de este equipo | CI en GitHub Actions: verify + stack completo + demo + invariantes | Ver estado del workflow en GitHub | `.github/workflows/ci.yml` |
+| Reproducibilidad (NO VERIFICADO en v1) | Sin verificar fuera de este equipo | CI en GitHub Actions: verify + stack completo + demo + invariantes | **Verificada**: la ejecución #1 (commit `8384a47`) levantó el stack desde cero en un runner limpio de GitHub; demo e invariantes PASS | `.github/workflows/ci.yml` |
 
 Se hicieron dos A/B válidos el mismo día, con datos recién reiniciados, el mismo calentamiento
 (50 RPS × 30 s) y los mismos escalones (50→100→200→300 RPS, 20 s cada uno); el segundo con el código

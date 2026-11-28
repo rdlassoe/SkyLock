@@ -47,7 +47,7 @@ Operación: [docs/runbook.md](docs/runbook.md) · Exposición: [docs/demo-script
 | RNF-07 Gossip | < 3 s con 1 réplica caída | **264–838 ms** | ✅ |
 | RNF-08 Borde | ≥ 95 % éxito, amp < 1.5× con 30 % de errores | **96.3–99.0 %**, **1.36–1.44×** | ✅ |
 | RNF-09 Observabilidad | traceId en todo; reserva reconstruible | traceparent en cada salto; cascada 2PC en el panel | ✅ |
-| RNF-10 Reproducibilidad | up + seed + demo < 5 min | demo ≈ 10 s; `pnpm verify:stack` automatiza todo | ✅ (CI en GitHub Actions levanta el stack desde cero: ver insignia) |
+| RNF-10 Reproducibilidad | up + seed + demo < 5 min | demo ≈ 10 s; `pnpm verify:stack` automatiza todo | ✅ máquina limpia verificada en CI (GitHub Actions: stack desde cero + demo + invariantes PASS) |
 | RNF-11 Mantenibilidad | `pnpm verify` verde | verde (lint, tipos estrictos, 176 tests); cobertura **dominio 87–96 %**, total 53.8 % | ✅ dominio · total < 80 % (infraestructura validada con checkpoints) |
 | RNF-12 Seguridad básica | sin secretos, rate limit, token de caos, Zod | ✅ (`.env` fuera del repo; 429 con Retry-After; 401/403 en caos) | ✅ |
 
