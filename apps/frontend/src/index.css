@@ -2,7 +2,62 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  color-scheme: dark;
+}
+
+body {
+  background: radial-gradient(1200px 600px at 10% -10%, rgb(14 165 233 / 0.08), transparent 60%),
+    radial-gradient(900px 500px at 110% 10%, rgb(168 85 247 / 0.07), transparent 60%), #020617;
+  min-height: 100vh;
+}
+
 :focus-visible {
   outline: 2px solid #38bdf8;
   outline-offset: 2px;
+}
+
+@keyframes shimmer {
+  from {
+    background-position: -200% 0;
+  }
+  to {
+    background-position: 200% 0;
+  }
+}
+@keyframes dash {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+.skeleton {
+  background: linear-gradient(90deg, rgb(30 41 59 / 0.6) 25%, rgb(51 65 85 / 0.6) 50%, rgb(30 41 59 / 0.6) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.6s linear infinite;
+}
+
+.scroll-thin {
+  scrollbar-width: thin;
+  scrollbar-color: #334155 transparent;
+}
+
+/* Flujo animado en las aristas del diagrama de topología. */
+.flow {
+  stroke-dasharray: 6 6;
+  animation: dash 0.8s linear infinite;
+}
+.flow-slow {
+  stroke-dasharray: 3 9;
+  animation: dash 1.6s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
