@@ -16,6 +16,12 @@ export default defineConfig({
       include: ['packages/*/src/**/*.ts'],
       exclude: ['**/*.test.ts', '**/index.ts'],
       reportsDirectory: 'artifacts/coverage',
+      reporter: ['text-summary', 'json-summary', 'html'],
+      // Medido el 2026-11-28: dominio 87–96 % de líneas; total 53.8 % (la infraestructura se valida
+      // con los checkpoints contra el stack real, no con tests unitarios). El umbral protege el dominio.
+      thresholds: {
+        'packages/*/src/domain/**': { lines: 85, functions: 75, branches: 75 },
+      },
     },
   },
 });

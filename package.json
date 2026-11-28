@@ -34,12 +34,14 @@
     "load:reads": "docker compose -f docker-compose.yml -f docker-compose.chaos.yml --profile chaos run --rm k6 run /scripts/reads.js",
     "load:saturation": "docker compose -f docker-compose.yml -f docker-compose.chaos.yml --profile chaos run --rm k6 run /scripts/saturation.js",
     "verify:stack": "pnpm run checkpoint:f2 && pnpm run checkpoint:f3 && pnpm run checkpoint:f4 && pnpm run checkpoint:f5 && pnpm run checkpoint:f6 && pnpm run checkpoint:f8 && pnpm run chaos:all && pnpm run invariants",
-    "evidence": "tsx scripts/evidence-index.ts"
+    "evidence": "tsx scripts/evidence-index.ts",
+    "test:coverage": "vitest run --coverage"
   },
   "devDependencies": {
     "@eslint/js": "9.15.0",
     "@redocly/cli": "1.25.11",
     "@types/node": "22.9.0",
+    "@vitest/coverage-v8": "2.1.5",
     "eslint": "9.15.0",
     "globals": "15.12.0",
     "prettier": "3.3.3",

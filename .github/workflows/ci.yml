@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Lint, tipos, tests y cobertura
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # compose:check necesita las variables obligatorias: se usan los valores de ejemplo.
+      - run: cp .env.example .env
+      - run: pnpm verify
+      - run: pnpm test:coverage
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: artifacts/coverage
+          if-no-files-found: ignore
+
+  stack:
+    name: Stack completo (demo + invariantes)
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Preparar .env (secretos de ejemplo y GID del socket de Docker)
+        run: |
+          cp .env.example .env
+          sed -i "s/^DOCKER_GID=.*/DOCKER_GID=$(stat -c %g /var/run/docker.sock)/" .env
+      - run: docker compose up -d --build --wait
+      - run: pnpm seed
+      - run: pnpm demo
+      - run: pnpm invariants
+      - name: Logs si algo falló
+        if: failure()
+        run: docker compose ps && docker compose logs --tail 80
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stack-artifacts
+          path: |
+            artifacts/demo
+            artifacts/invariants
+          if-no-files-found: ignore
+      - if: always()
+        run: docker compose down -v
