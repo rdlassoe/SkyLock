@@ -26,9 +26,20 @@ antes de reenviarse a booking:
   `ADMISSION_DECREASE` (0.8), como mucho una vez cada `ADMISSION_COOLDOWN_MS` (200 ms).
 - **Rechazo barato.** Lo que excede el límite recibe al instante `503 BACKPRESSURE` con
   `Retry-After`, sin tocar booking, seat-lock ni Postgres.
-- **Acotado por la ley de Little.** Capacidad medida ≈ 150 RPS × ≈ 0.25 s ⇒ ≈ 40 en vuelo: inicial
-  40, mínimo 8, **máximo 80**. Un primer ajuste con máximo 400 era inútil: con carga baja el límite
-  subía hasta 400 y, al llegar la ráfaga, tardaba ≈ 5 s en bajar mientras la cola ya se había formado.
+- **Parámetros: ráfagas sí, sobrecarga sostenida no.** Inicial **200**, máximo **250**, mínimo 8.
+  Historia del ajuste, toda medida:
+  1. Máximo 400: con carga baja el límite subía a 400 y, ante la sobrecarga, tardaba ≈ 5 s en bajar.
+  2. Máximo 80 e inicial 40 (ley de Little: ≈ 150 RPS × 0.25 s ≈ 40 en vuelo): frenaba bien la
+     sobrecarga sostenida, pero **rechazaba las ráfagas cortas** que el sistema sí aguanta. El Acto 1
+     de la demo (200 compradores simultáneos sobre 100 asientos) pasó de 100 × 201 + 100 × 409 a
+     ≈ 16 × 201 + 184 × 503: la exclusión mutua dejaba de verse.
+  3. Inicial 200 y máximo 250, más dos reglas de recuperación: con latencia por debajo de la mitad del
+     objetivo el límite crece +1 por éxito (no +1/límite), y si pasan `ADMISSION_RECOVER_MS` (5 s) sin
+     señales de sobrecarga vuelve al inicial. Sin la segunda, tras el failover de una demo el límite
+     se quedaba en el mínimo (no hay éxitos con los que crecer si el tráfico cesa) y la siguiente
+     ráfaga se rechazaba. Bajo sobrecarga sostenida las señales llegan cada 200 ms y el freno se
+     mantiene. Resultado: demo 6/6 PASS con 100 × 201 + 100 × 409 en 5 de 6 (la primera, en frío
+     tras recrear el edge, 21 × 503 y aun así los 100 asientos vendidos).
 - **Desactivable** con `ADMISSION_ENABLED=false` para el A/B.
 - **Observable:** `edge_admission_limit`, `edge_admission_rejected_total`, `admission` en
   `/v1/metrics/summary` y `/v1/edge/upstreams`, y una tarjeta en el panel (Métricas).
@@ -47,7 +58,26 @@ consenso sin una campaña completa de caos era un riesgo de corrección mayor qu
 
 ## Resultados medidos
 
-**Control de admisión — A/B final (código definitivo, edge recreado antes de cada lado).**
+**Control de admisión — A/B definitivo (parámetros finales: inicial 200, máximo 250, recuperación
+rápida y por tiempo; edge recreado antes de cada lado; seat-lock ya con ≈ 500 MB por réplica, R-26).**
+
+| Escalón | Sin control: aceptadas / errores / p95 / p99 | Con control: aceptadas / rechazadas 503 / errores / p95 / p99 |
+|---|---|---|
+| 50 RPS | 1001 / 0 / 172 / 215 ms | 1001 / 0 / 0 / 171 / 203 ms |
+| 100 RPS | 2001 / 0 / 186 / 228 ms | 2001 / 0 / 0 / 214 / 383 ms |
+| 200 RPS | 4001 / 0 / **547** / 712 ms | 2997 / 485 / 0 / 389 / 511 ms |
+| 300 RPS | **260 / 2204** / 1223 / 1263 ms (1038 descartadas) | **2954** / 2919 / **14** / 657 / 1485 ms |
+| Recuperación tras la carga | **> 260 s sin volver a estar sano** | 0 s |
+
+Lectura honesta: los parámetros finales priorizan **tolerar ráfagas** (la demo y el simulador de
+competencia dependen de ello) sobre la latencia bajo sobrecarga **sostenida**. A 300 RPS sostenidos
+el p95 de lo admitido (657 ms) ya **no cumple RNF-02**; con los parámetros intermedios (máximo 80)
+sí lo cumplía (293–299 ms), pero rechazaba ráfagas sanas. Lo que se mantiene en las tres mediciones:
+**sin control de admisión el sistema colapsa y no se recupera solo; con control sigue sirviendo y se
+recupera al instante.** Ajuste pendiente: un límite que distinga ráfaga corta de sobrecarga sostenida
+(p. ej. cola acotada con timeout corto).
+
+**A/B intermedio (máximo 80, inicial 40; código previo a la recuperación por tiempo).**
 
 | Escalón | Sin control: aceptadas / errores / p95 / p99 | Con control: aceptadas / rechazadas 503 / errores / p95 / p99 |
 |---|---|---|
@@ -95,3 +125,21 @@ el cambio: F6 PASS (97.0 %, amplificación 1.45×).
 - **−** Un cliente puede recibir 503 aunque el sistema "aguantara" esperando; el `Retry-After` lo
   mitiga. El límite es por instancia de edge (con varias instancias habría que repartirlo).
 - **−** R-16 sigue abierto; CH-11 lo deja medido y reproducible para quien lo aborde.
+
+## R-27 — escritura ambigua del WAL de billing (hallazgo de este ADR, corregido)
+
+Tras la curva sin control de admisión, `pnpm invariants` dio **I4 FAIL: 90 transacciones atascadas**
+(73 COMPENSATING, 17 ABORTING) y las reservas nuevas devolvían 503. Billing respondía 500 a cada
+compensación: el primario (nodo 2) creía que su último LSN era 186110, pero su tabla
+`replication_log` ya tenía hasta el 186122. Causa: con Postgres saturado, el INSERT de las entradas
+recibidas del primario anterior se guardó pero la llamada devolvió *Query read timeout*; el nodo no
+las anotó en memoria y, al ser promovido, cada escritura nueva chocaba con un LSN existente
+(clave duplicada), para siempre.
+
+Corrección (`billing/src/domain/node.ts`): toda escritura del WAL pasa por `appendWal`; si falla, el
+nodo relee de la base lo que realmente quedó persistido y realinea su log (`reconcileIfSuspect`,
+también antes de procesar un lote, de aceptar replicación y de promoverse). Dos tests reproducen el
+escenario (pasivo y primario) y **fallan sin el arreglo**. Tras desplegarlo, las 90 transacciones se
+resolvieron solas en < 20 s, ambos nodos quedaron en el mismo LSN y los invariantes 5/5 en PASS. La
+seguridad nunca se rompió: I1–I3 e I5 estuvieron en PASS también durante el bloqueo.
+

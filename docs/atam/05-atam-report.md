@@ -108,21 +108,29 @@ Ordenados por impacto. Todos se corrigieron salvo indicación, y todos tienen me
    0 violaciones); 2 de 4 secuencias F4→F5 fallaron. Lease 900 ms / sospecha 1000 ms ⇒ 3/3 PASS, a
    cambio de elegir en 1.35–2.58 s en lugar de ≈ 1.75 s.
 10. **Capacidad** (R-23, **mitigado en el ATAM v2**): en el v1, ≈ 200 RPS de reservas y colapso a
-   300 RPS. El v2 añadió un límite de concurrencia adaptativo en el edge (ADR-0010). En dos A/B a
-   300 RPS: sin control, p95 837–2709 ms y 103–4268 errores (en la segunda el sistema no se recuperó
-   solo en > 4 min); con control, p95 293–299 ms, 0 errores y recuperación inmediata, rechazando
-   rápido el 7–18 %. Con 400 RPS
+   300 RPS. El v2 añadió un límite de concurrencia adaptativo en el edge (ADR-0010). En tres A/B a
+   300 RPS: sin control, 103–4268 errores y dos veces sin recuperarse solo en > 4 min; con control,
+   0–14 errores y recuperación inmediata. Tensión medida: un límite bajo (máximo 80) da p95 293 ms
+   pero rechaza ráfagas sanas (la demo pasaba de 100/100 a 16 ganadores + 184 × 503); el ajuste
+   final (máximo 250) acepta las ráfagas pero a 300 RPS sostenidos el p95 sube a 657 ms. Con 400 RPS
    el propio Docker Desktop dejó de responder: el host es el límite del laboratorio.
 11. **El log sin compactar degrada el sistema con el uso** (R-26, nuevo en el v2): tras ~300 000
    entradas cada réplica de seat-lock ocupaba ~1 GB y bajo carga había elecciones en cadena. Parte del
    "colapso a 300 RPS" del v1 se debía a esto. Y el log vuelve a crecer rápido: tras un día de
    pruebas de carga, cada réplica pasó de 32 MB a ≈ 400 MB.
+12. **Un bug de disponibilidad en billing solo visible bajo sobrecarga** (R-27): con Postgres
+   saturado, un INSERT del WAL quedó guardado pero la llamada devolvió timeout; el nodo no lo anotó en
+   memoria y, al ser promovido en el siguiente failover, cada escritura chocaba con un LSN existente.
+   Billing quedó bloqueado y 90 transacciones atascadas, **sin romper la seguridad** (invariantes de
+   dinero y asientos en PASS). Lo encontró `pnpm invariants` (I4) tras la curva sin control de
+   admisión: otra vez, los invariantes ejecutables vieron lo que nada más vio.
 
 ## 5. Riesgos priorizados
 
 | Prioridad | Riesgo | Estado |
 |---|---|---|
 | 1 | R-16 Fallo gris del líder | Abierto, medido con CH-11 (3/3 FAIL): deposición por latencia de replicación |
+| 1a | R-27 Escritura ambigua del WAL de billing | **Corregido** (ADR-0010): realineación con lo persistido |
 | 1b | R-26 Log de seat-lock sin compactación | Abierto (nuevo): instantáneas + compactación; operativo: backup + reinicio |
 | 2 | R-21 Frío / ráfaga tras inactividad | Mitigado en disponibilidad; latencia residual |
 | 3 | R-23 Sin control de admisión | **Mitigado** (ATAM v2): límite adaptativo en el edge, ADR-0010 |
@@ -177,7 +185,8 @@ Tabla completa: [`03-analysis.md` §4](03-analysis.md#4-riesgos).
 
 | Riesgo | Antes (v1) | Táctica | Después (v2) | Evidencia |
 |---|---|---|---|---|
-| R-23 Sin control de admisión | 300 RPS: p95 837–2709 ms, 103–4268 errores; una vez sin recuperarse en > 4 min | Límite de concurrencia adaptativo (AIMD) con 503 inmediato | 300 RPS: p95 **293–299 ms**, p99 340–456 ms, **0 errores**, recuperación inmediata, 7–18 % rechazado rápido | `artifacts/load/saturation-*-admission-{off,on}-v{2,3}.json` |
+| R-23 Sin control de admisión | 300 RPS: 103–4268 errores; dos veces sin recuperarse en > 4 min | Límite de concurrencia adaptativo (AIMD) con 503 inmediato y recuperación | 300 RPS: **0–14 errores, recuperación inmediata**; p95 293–299 ms (máx. 80) o 657 ms (máx. 250, ráfagas OK) | `artifacts/load/saturation-*-admission-{off,on}-v{2,3,4}.json` |
+| R-27 (nuevo) Escritura ambigua del WAL de billing | Billing bloqueado tras un failover bajo sobrecarga; 90 tx atascadas | Realinear el log con lo persistido tras un fallo de escritura | 2 tests que fallan sin el arreglo; 90 tx resueltas solas; invariantes 5/5 | `billing/src/domain/billing.test.ts` |
 | R-16 Fallo gris | Observado de forma indirecta (CH-07) | Escenario dedicado CH-11 | Medido y reproducible: 3/3 FAIL de disponibilidad, seguridad intacta | `artifacts/chaos/CH-11-*.json` |
 | R-26 Log sin compactar (nuevo) | — | Hallazgo al medir R-23 | Documentado; mitigación operativa (backup + reinicio) | runbook §3, este informe §4.11 |
 | Cobertura (NO VERIFICADO en v1) | Sin medir | `vitest --coverage` + umbral en CI | Dominio 87–96 % de líneas; total 53.8 % (la infraestructura se valida con checkpoints) | `pnpm test:coverage`, `.github/workflows/ci.yml` |

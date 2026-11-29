@@ -53,9 +53,9 @@ medido antes y después en el ATAM." Citar uno: "matar al líder pasó de **no r
 
 ### Extra si hay tiempo (ATAM v2, 1 min)
 **Decir:** "El ATAM no terminó en un informe: cerramos el ciclo." **Mostrar:** pestaña Métricas →
-tarjeta *Admisión (R-23)*. **Citar:** "A 300 reservas/s, sin control de admisión hubo 4268 errores y el
-sistema no se recuperó solo en más de 4 minutos; con el límite adaptativo, 0 errores y p95 de 299 ms,
-rechazando rápido el 18 % con un 503." Y la
+tarjeta *Admisión (R-23)*. **Citar:** "A 300 reservas/s sostenidas, sin control de admisión hubo miles
+de errores y el sistema no se recuperó solo en más de 4 minutos; con el límite adaptativo sigue en
+pie y se recupera al instante, rechazando con un 503 rápido lo que no cabe." Y la
 honestidad: "CH-11 mide el fallo gris (R-16): un líder lento no se reemplaza y el éxito cae al
 84–88 %. Lo dejamos medido y reproducible; la mitigación es trabajo futuro."
 
