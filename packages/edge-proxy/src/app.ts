@@ -77,6 +77,7 @@ export function buildEdge(config: EdgeConfig): ServiceKit & { forwarder: Forward
           targetMs: config.ADMISSION_TARGET_MS,
           decrease: config.ADMISSION_DECREASE,
           cooldownMs: config.ADMISSION_COOLDOWN_MS,
+          recoverAfterMs: config.ADMISSION_RECOVER_MS,
           alpha: 0.1,
         },
         kit.clock,

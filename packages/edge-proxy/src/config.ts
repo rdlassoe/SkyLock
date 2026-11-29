@@ -59,12 +59,13 @@ export const edgeConfigSchema = baseConfigSchema
      * por debajo del RNF-02 (p95 < 400 ms) para dejar margen a la cola.
      */
     ADMISSION_ENABLED: envBool(true),
-    ADMISSION_INITIAL: envInt(40, 1, 10_000),
+    ADMISSION_INITIAL: envInt(200, 1, 10_000),
     ADMISSION_MIN: envInt(8, 1, 10_000),
-    ADMISSION_MAX: envInt(80, 1, 100_000),
+    ADMISSION_MAX: envInt(250, 1, 100_000),
     ADMISSION_TARGET_MS: envInt(300, 10, 60_000),
     ADMISSION_DECREASE: envNumber(0.8, 0.1, 0.99),
     ADMISSION_COOLDOWN_MS: envInt(200, 0, 60_000),
+    ADMISSION_RECOVER_MS: envInt(5000, 0, 600_000),
     RATE_LIMIT_RPS: envNumber(20, 0.1, 100_000),
     RATE_LIMIT_BURST: envInt(40, 1, 1_000_000),
   })

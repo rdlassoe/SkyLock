@@ -384,6 +384,7 @@ describe('control de admisión adaptativo (R-23)', () => {
     decrease: 0.5,
     cooldownMs: 100,
     alpha: 1, // sin suavizado: cada muestra fija la EWMA (test determinista)
+    recoverAfterMs: 5000,
   };
 
   it('rechaza lo que excede el límite y vuelve a admitir al liberar', () => {
@@ -393,6 +394,38 @@ describe('control de admisión adaptativo (R-23)', () => {
     expect(lim.snapshot().rejected).toBe(1);
     lim.release(50, false);
     expect(lim.tryAcquire()).toBe(true);
+  });
+
+  it('con latencia muy baja recupera rápido (+1 por éxito); cerca del objetivo, +1/límite', () => {
+    const fast = new AdaptiveLimiter(admissionCfg, new FakeClock());
+    for (let i = 0; i < 20; i++) {
+      fast.tryAcquire();
+      fast.release(50, false); // 50 ms < objetivo/2 (150 ms)
+    }
+    expect(fast.snapshot().limit).toBe(30);
+    const slow = new AdaptiveLimiter(admissionCfg, new FakeClock());
+    for (let i = 0; i < 10; i++) {
+      slow.tryAcquire();
+      slow.release(250, false); // 250 ms: sano pero cerca del objetivo (300 ms)
+    }
+    expect(slow.snapshot().limit).toBeGreaterThan(10.9);
+    expect(slow.snapshot().limit).toBeLessThan(11.1);
+  });
+
+  it('tras una sobrecarga puntual vuelve al límite inicial si no hay más señales en recoverAfterMs', async () => {
+    const clock = new FakeClock();
+    const lim = new AdaptiveLimiter(admissionCfg, clock);
+    lim.tryAcquire();
+    lim.release(900, false);
+    expect(lim.snapshot().limit).toBe(5);
+    await clock.advance(4999);
+    lim.tryAcquire();
+    expect(lim.snapshot().limit).toBe(5); // aún dentro de la ventana
+    lim.release(10, false);
+    await clock.advance(5000);
+    expect(lim.tryAcquire()).toBe(true);
+    expect(lim.snapshot().limit).toBe(10);
+    expect(lim.snapshot().ewmaMs).toBeNull();
   });
 
   it('crece de forma aditiva con latencia sana y nunca supera el máximo', () => {

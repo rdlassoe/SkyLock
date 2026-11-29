@@ -199,6 +199,11 @@ export interface AdmissionConfig {
   cooldownMs: number;
   /** Peso de la EWMA de latencia (0..1]. */
   alpha: number;
+  /**
+   * Sin señales de sobrecarga durante este tiempo, el límite vuelve a `initial` (y la EWMA se olvida).
+   * Bajo sobrecarga sostenida las señales llegan cada `cooldownMs`, así que el freno se mantiene.
+   */
+  recoverAfterMs: number;
 }
 
 /**
@@ -223,6 +228,12 @@ export class AdaptiveLimiter {
   }
 
   tryAcquire(): boolean {
+    // Tras una sobrecarga puntual (p. ej. un failover) no hay éxitos con los que crecer si el tráfico
+    // cesa: sin esta regla la siguiente ráfaga sana se rechazaba casi entera (hallazgo de la demo).
+    if (this.limitValue < this.cfg.initial && this.clock.monotonicMs() - this.lastDecrease >= this.cfg.recoverAfterMs) {
+      this.limitValue = this.cfg.initial;
+      this.ewma = null;
+    }
     if (this.inflightCount >= Math.floor(this.limitValue)) {
       this.rejectedCount++;
       return false;
@@ -242,7 +253,11 @@ export class AdaptiveLimiter {
         this.lastDecrease = now;
       }
     } else {
-      this.limitValue = Math.min(this.cfg.max, this.limitValue + 1 / this.limitValue);
+      // Recuperación rápida: con latencia muy por debajo del objetivo el sistema está holgado y el
+      // límite crece +1 por éxito (si no, +1/límite, AIMD clásico). Sin esto, volver de 40 a 200 tras
+      // una sobrecarga costaba miles de peticiones y una ráfaga sana se rechazaba (hallazgo de la demo).
+      const step = this.ewma < this.cfg.targetMs / 2 ? 1 : 1 / this.limitValue;
+      this.limitValue = Math.min(this.cfg.max, this.limitValue + step);
     }
   }
 
