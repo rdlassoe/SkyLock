@@ -122,8 +122,17 @@ async function main(): Promise<void> {
     { zone: 'A', rows: 10, seatsPerRow: 10, basePriceCents: 10_000 },
     { zone: 'B', rows: 5, seatsPerRow: 10, basePriceCents: 8_000 },
   ]);
-  const map = (await http<{ seats: { seatId: string; zone: string }[] }>('GET', `${EDGE}/v1/events/${eventId}/seats`))
-    .json.seats;
+  // El edge lee el mapa de un seguidor: justo tras sembrar puede no haber aplicado aún el evento
+  // (404). Se espera a que el mapa completo sea legible (hallazgo de la CI, ejecución #2).
+  const { value: map } = await waitFor(
+    'mapa del evento legible en las réplicas',
+    async () => {
+      const r = await http<{ seats?: { seatId: string; zone: string }[] }>('GET', `${EDGE}/v1/events/${eventId}/seats`);
+      return r.status === 200 && Array.isArray(r.json?.seats) && r.json.seats.length === 150 ? r.json.seats : null;
+    },
+    10_000,
+    100,
+  );
   const zoneA = map.filter((s) => s.zone === 'A').map((s) => s.seatId);
   const zoneB = map.filter((s) => s.zone === 'B').map((s) => s.seatId);
   console.log(`   ${seed.seats} asientos; precio convergido en las 3 réplicas de pricing en ${seed.convergeMs} ms`);
@@ -142,8 +151,10 @@ async function main(): Promise<void> {
   const { value: soldA } = await waitFor(
     'mapa estable tras la ráfaga',
     async () => {
-      const m = (await http<{ seats: { zone: string; status: string }[] }>('GET', `${EDGE}/v1/events/${eventId}/seats`))
-        .json.seats;
+      const m = (
+        await http<{ seats?: { zone: string; status: string }[] }>('GET', `${EDGE}/v1/events/${eventId}/seats`)
+      ).json?.seats;
+      if (!Array.isArray(m)) return null;
       const locked = m.filter((s) => s.zone === 'A' && s.status === 'LOCKED').length;
       return locked === 0 ? m.filter((s) => s.zone === 'A' && s.status === 'SOLD').length : null;
     },
@@ -303,40 +314,59 @@ async function main(): Promise<void> {
   // Tras el failover el recovery de booking puede tardar unos segundos en cerrar las transacciones
   // que quedaron a medias (COMMITTING): se espera a que el estado converja (hasta 15 s) antes de
   // comparar, y se registra cuánto tardó. Si no converge, la comparación falla con los últimos datos.
+  // Durante la recuperación las auditorías pueden responder 503 o fallar (billing cambiando de
+  // primario, booking cerrando transacciones): eso es "aún no convergido", no un error de la demo
+  // (hallazgo de la CI, ejecución #2: el script se caía al leer un cuerpo de error).
   const snapshot = async () => {
-    const prim = await billingPrimary();
-    const ledger = (
-      await http<{
+    try {
+      const prim = await billingPrimary();
+      const ledgerRes = await http<{
         capturedCents: number;
         transactionsCents: number;
         receiptsCents: number;
         duplicateTxIds: number;
         capturedTxIds: string[];
-      }>('GET', `http://localhost:${BILLING[prim?.id ?? 1]?.port}/v1/audit/ledger`, undefined, {}, 5000)
-    ).json;
-    const committed = (
-      await http<{ committed: { txId: string }[] }>('GET', `${BOOKING}/v1/audit/summary?eventId=${eventId}`)
-    ).json.committed;
-    const captured = new Set(ledger.capturedTxIds);
-    const notCaptured = committed.filter((c) => !captured.has(c.txId)).length;
-    const soldAll = (
-      await http<{ seats: { status: string }[] }>('GET', `${EDGE}/v1/events/${eventId}/seats`)
-    ).json.seats.filter((s) => s.status === 'SOLD').length;
-    return { ledger, committed, notCaptured, soldAll };
+      }>('GET', `http://localhost:${BILLING[prim?.id ?? 1]?.port}/v1/audit/ledger`, undefined, {}, 5000);
+      const summaryRes = await http<{ committed: { txId: string }[] }>(
+        'GET',
+        `${BOOKING}/v1/audit/summary?eventId=${eventId}`,
+      );
+      const seatsRes = await http<{ seats: { status: string }[] }>('GET', `${EDGE}/v1/events/${eventId}/seats`);
+      const ledger = ledgerRes.json;
+      const committed = summaryRes.json?.committed;
+      const seats = seatsRes.json?.seats;
+      if (ledgerRes.status !== 200 || !Array.isArray(ledger?.capturedTxIds)) return null;
+      if (summaryRes.status !== 200 || !Array.isArray(committed)) return null;
+      if (seatsRes.status !== 200 || !Array.isArray(seats)) return null;
+      const captured = new Set(ledger.capturedTxIds);
+      const notCaptured = committed.filter((c) => !captured.has(c.txId)).length;
+      const soldAll = seats.filter((s) => s.status === 'SOLD').length;
+      return { ledger, committed, notCaptured, soldAll };
+    } catch {
+      return null;
+    }
   };
   const tSettle = performance.now();
+  let last: Awaited<ReturnType<typeof snapshot>> = null;
   const settled = await waitFor(
     '2PC convergido (COMMITTED = SOLD, todo cobrado)',
     async () => {
       const x = await snapshot();
-      return x.committed.length === x.soldAll && x.notCaptured === 0 ? x : null;
+      if (x) last = x;
+      return x && x.committed.length === x.soldAll && x.notCaptured === 0 ? x : null;
     },
     15_000,
     500,
   ).catch(() => null);
-  const { ledger, committed, notCaptured, soldAll } = settled?.value ?? (await snapshot());
+  const final = settled?.value ?? last;
+  if (!final) throw new Error('auditorías de billing/booking/seat-lock inaccesibles durante 15 s');
+  const { ledger, committed, notCaptured, soldAll } = final;
   const settleMs = Math.round(performance.now() - tSettle);
-  console.log(`   2PC convergido en ${settleMs} ms (recovery de transacciones a medias tras el failover)`);
+  console.log(
+    settled
+      ? `   2PC convergido en ${settleMs} ms (recovery de transacciones a medias tras el failover)`
+      : `   2PC SIN converger tras ${settleMs} ms: se compara el último estado leído`,
+  );
   cp.evidence.invariants = {
     seatViol,
     ledger: { ...ledger, capturedTxIds: ledger.capturedTxIds.length },
