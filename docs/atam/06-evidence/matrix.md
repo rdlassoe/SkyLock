@@ -1,6 +1,6 @@
 # Matriz de evidencia (generada)
 
-> Generada por `npx tsx scripts/evidence-index.ts` a partir del artefacto más reciente de cada prueba (2026-11-29T02:51:42.145Z). No editar a mano.
+> Generada por `npx tsx scripts/evidence-index.ts` a partir del artefacto más reciente de cada prueba (2026-11-29T03:10:27.266Z). No editar a mano.
 
 | Escenario | Test que lo valida | Artefacto | Resultado |
 |---|---|---|---|
@@ -17,8 +17,8 @@
 | QA-09 (frío, pool pre-calentado) | idem | `artifacts/load/reservations-200rps-2026-11-23T08-12-57-220Z-cold-warmpool.json` | 197 RPS · med 167 · p95 866 · p99 1213 ms · fallos 0.03 % |
 | QA-10 Lecturas 500 RPS | `tests/load/k6/reads.js` | `artifacts/load/reads-500rps-2026-11-23T08-21-07-025Z.json` | 499 RPS · med 3 · p95 17 · p99 154 ms · fallos 0.02 % |
 | QA-11 Contención 20:1 | `scripts/f5-checkpoint.ts` (latencias en `evidence.burst`) | `artifacts/f5/checkpoint-2026-11-29T02-46-32-722Z.json` | ✅ SOLD-1: 50 |
-| QA-12 Saturación sin control de admisión | `tests/load/k6/saturation.js` (ADMISSION_ENABLED=false) | `artifacts/load/saturation-2026-11-29T02-35-02-853Z-admission-off-v4.json` | 60 RPS · med 157 · p95 2805 · p99 79614 ms · fallos 26.24 % |
-| QA-25 Saturación con control de admisión (R-23) | `tests/load/k6/saturation.js` (ADMISSION_ENABLED=true) | `artifacts/load/saturation-2026-11-29T02-31-27-180Z-admission-on-v4.json` | 131 RPS · med 152 · p95 396 · p99 815 ms · fallos 28.25 % |
+| QA-12 Saturación sin control de admisión | `tests/load/k6/saturation.js` (ADMISSION_ENABLED=false) | `artifacts/load/saturation-2026-11-29T03-09-15-861Z-admission-off-v5.json` | 23 RPS · med 161 · p95 2699 · p99 2999 ms · fallos 31.31 % |
+| QA-25 Saturación con control de admisión (R-23) | `tests/load/k6/saturation.js` (ADMISSION_ENABLED=true) | `artifacts/load/saturation-2026-11-29T03-03-36-221Z-admission-on-v5.json` | 128 RPS · med 144 · p95 364 · p99 830 ms · fallos 42.80 % |
 | QA-13 30 % de errores | `scripts/f6-checkpoint.ts` | `artifacts/f6/checkpoint-2026-11-29T02-47-10-712Z.json` | ✅ RNF08-SUCCESS: 97.7 %<br>✅ RNF08-AMP: 1.367<br>✅ AB-0.1: éxito 75.7 %, amp 1.170 |
 | QA-14 Tormenta | CH-09 + `f6` STORM | `artifacts/chaos/CH-09-2026-11-29T02-50-04-918Z.json` | ✅ PASS — amplification=0.423, bookingCircuitOpened=2, recoverMs=710 (histórico 17/17 PASS) |
 | QA-15 Pricing lento | CH-03 | `artifacts/chaos/CH-03-2026-11-29T02-48-45-176Z.json` | ✅ PASS — readSuccessRate=1, readP95Ms=811, staleServed=77, pricingCircuitsOpen=6, reservationSuccess=1 (histórico 14/19 PASS) |
@@ -27,12 +27,12 @@
 | QA-17 Caos reproducible | `pnpm chaos:all` | `artifacts/chaos/` | CH-01 PASS · CH-02 PASS · CH-03 PASS · CH-04 PASS · CH-05 PASS · CH-06 PASS · CH-07 PASS · CH-08 PASS · CH-09 PASS · CH-10 PASS · CH-11 FAIL |
 | QA-18 Traza end-to-end | `scripts/f8-checkpoint.ts` | `artifacts/f8/checkpoint-2026-11-29T02-48-09-972Z.json` | ✅ TRACE: COMMITTED · 6 fases |
 | QA-19 Panel en vivo | `scripts/f8-checkpoint.ts` | `artifacts/f8/checkpoint-2026-11-29T02-48-09-972Z.json` | ✅ SSE: 0 ms, 0 perdidos<br>✅ MAP: 20 |
-| QA-20 Invariantes | `scripts/verify-invariants.ts` | `artifacts/invariants/checkpoint-2026-11-29T02-51-23-474Z.json` | ✅ I1-I2: 0<br>✅ I3: 585723012/585723012/585723012 · dup 0<br>✅ I4: 0<br>✅ I5: 0 de 200 incoherentes |
+| QA-20 Invariantes | `scripts/verify-invariants.ts` | `artifacts/invariants/checkpoint-2026-11-29T03-09-33-603Z.json` | ✅ I1-I2: 0<br>✅ I3: 681548962/681548962/681548962 · dup 0<br>✅ I4: 0<br>✅ I5: 0 de 200 incoherentes |
 | QA-21 Rate limit | `scripts/f6-checkpoint.ts` | `artifacts/f6/checkpoint-2026-11-29T02-47-10-712Z.json` | ✅ RATE: 19 × 429, Retry-After=1<br>✅ AUTH: 401/401/400, reenviadas=0 |
 | QA-22 Caos autorizado | `runner.test.ts` (403 sin label, 409 concurrente), `service.test.ts` (token) | `pnpm verify` | tests unitarios en verde (ver salida de `pnpm verify`) |
 | QA-23 Kill del coordinador | `scripts/f5-checkpoint.ts` | `artifacts/f5/checkpoint-2026-11-29T02-46-32-722Z.json` | ✅ CRASH-1: ABORTED:20<br>✅ CRASH-2: 0<br>✅ CRASH-3: 20 |
 | QA-24 A/B por configuración | `f6` (RETRY_BUDGET_RATIO) + k6 (PHASE_LOG_ASYNC_COMMIT) | `artifacts/f6/checkpoint-2026-11-29T02-47-10-712Z.json` | ✅ AB-0.1: éxito 75.7 %, amp 1.170 |
-| Demo de exposición | `scripts/demo.ts` | `artifacts/demo/checkpoint-2026-11-29T02-51-07-273Z.json` | ✅ BURST: 100 vs 100<br>✅ ELECTION: 1250 ms<br>✅ SEAT-WRITES: 1800 ms<br>✅ FAILOVER: 2047 ms<br>✅ INV-2PC: 111 COMMITTED · 111 SOLD · 0 sin cobro |
+| Demo de exposición | `scripts/demo.ts` | `artifacts/demo/checkpoint-2026-11-29T03-00-48-789Z.json` | ✅ BURST: 100 vs 100<br>✅ ELECTION: 1572 ms<br>✅ SEAT-WRITES: 2214 ms<br>✅ FAILOVER: 2051 ms<br>✅ INV-2PC: 112 COMMITTED · 112 SOLD · 0 sin cobro |
 
 ## Histórico de corridas (PASS / total, incluye las corridas que destaparon los hallazgos)
 
@@ -42,5 +42,5 @@
 - `f5`: 18/28
 - `f6`: 25/36
 - `f8`: 9/10
-- `demo`: 41/51
-- `invariants`: 11/16
+- `demo`: 47/57
+- `invariants`: 12/17

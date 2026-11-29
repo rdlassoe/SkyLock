@@ -104,12 +104,12 @@ const rows: [string, string, { src: string; res: string }][] = [
   [
     'QA-12 Saturación sin control de admisión',
     '`tests/load/k6/saturation.js` (ADMISSION_ENABLED=false)',
-    load('saturation-', (f) => f.includes('admission-off-v4')),
+    load('saturation-', (f) => f.includes('admission-off-v5')),
   ],
   [
     'QA-25 Saturación con control de admisión (R-23)',
     '`tests/load/k6/saturation.js` (ADMISSION_ENABLED=true)',
-    load('saturation-', (f) => f.includes('admission-on-v4')),
+    load('saturation-', (f) => f.includes('admission-on-v5')),
   ],
   ['QA-13 30 % de errores', '`scripts/f6-checkpoint.ts`', cp('f6', ['RNF08-SUCCESS', 'RNF08-AMP', 'AB-0.1'])],
   ['QA-14 Tormenta', 'CH-09 + `f6` STORM', chaos('CH-09')],

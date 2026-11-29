@@ -26,20 +26,24 @@ antes de reenviarse a booking:
   `ADMISSION_DECREASE` (0.8), como mucho una vez cada `ADMISSION_COOLDOWN_MS` (200 ms).
 - **Rechazo barato.** Lo que excede el límite recibe al instante `503 BACKPRESSURE` con
   `Retry-After`, sin tocar booking, seat-lock ni Postgres.
-- **Parámetros: ráfagas sí, sobrecarga sostenida no.** Inicial **200**, máximo **250**, mínimo 8.
-  Historia del ajuste, toda medida:
-  1. Máximo 400: con carga baja el límite subía a 400 y, ante la sobrecarga, tardaba ≈ 5 s en bajar.
-  2. Máximo 80 e inicial 40 (ley de Little: ≈ 150 RPS × 0.25 s ≈ 40 en vuelo): frenaba bien la
-     sobrecarga sostenida, pero **rechazaba las ráfagas cortas** que el sistema sí aguanta. El Acto 1
-     de la demo (200 compradores simultáneos sobre 100 asientos) pasó de 100 × 201 + 100 × 409 a
-     ≈ 16 × 201 + 184 × 503: la exclusión mutua dejaba de verse.
-  3. Inicial 200 y máximo 250, más dos reglas de recuperación: con latencia por debajo de la mitad del
-     objetivo el límite crece +1 por éxito (no +1/límite), y si pasan `ADMISSION_RECOVER_MS` (5 s) sin
-     señales de sobrecarga vuelve al inicial. Sin la segunda, tras el failover de una demo el límite
-     se quedaba en el mínimo (no hay éxitos con los que crecer si el tráfico cesa) y la siguiente
-     ráfaga se rechazaba. Bajo sobrecarga sostenida las señales llegan cada 200 ms y el freno se
-     mantiene. Resultado: demo 6/6 PASS con 100 × 201 + 100 × 409 en 5 de 6 (la primera, en frío
-     tras recrear el edge, 21 × 503 y aun así los 100 asientos vendidos).
+- **Parámetros: límite conservador + clientes que reintentan.** Inicial **40**, máximo **80**,
+  mínimo 8, y dos reglas de recuperación: con latencia por debajo de la mitad del objetivo el límite
+  crece +1 por éxito (no +1/límite), y si pasan `ADMISSION_RECOVER_MS` (5 s) sin señales de
+  sobrecarga vuelve al inicial (sin ella, tras el failover de una demo el límite se quedaba en el
+  mínimo: no hay éxitos con los que crecer si el tráfico cesa). Historia del ajuste, toda medida:
+  1. Máximo 400: con carga baja el límite subía a 400 y ante la sobrecarga tardaba ≈ 5 s en bajar.
+  2. Máximo 80 (ley de Little: ≈ 150 RPS × 0.25 s ≈ 40 en vuelo): a 300 RPS p95 293–299 ms y 0
+     errores, pero el Acto 1 de la demo (200 compradores simultáneos) pasaba de 100 × 201 + 100 × 409
+     a ≈ 16 × 201 + 184 × 503.
+  3. Se probó subir a inicial 200 / máximo 250 para "dejar pasar" la ráfaga: en local funcionaba,
+     pero en el runner de la CI (más lento, en frío) la ráfaga saturaba booking ⇒ **183 × 504** con
+     los 100 asientos vendidos (resultado desconocido para el cliente), y a 300 RPS sostenidos el p95
+     subía a 657 ms. Descartado.
+  4. **Decisión final:** volver al límite conservador y que el cliente se comporte como un cliente
+     real de un sistema que desprende carga: ante 503/504 reintenta tras `Retry-After` con la **misma
+     Idempotency-Key** hasta una respuesta definitiva. La demo y el simulador del panel lo hacen. La
+     ráfaga entra escalonada: demo 6/6 con exactamente 100 × 201 + 100 × 409 (228–895 reintentos,
+     1.4–3.1 s), incluida la primera en frío. El problema no era el límite, era el cliente.
 - **Desactivable** con `ADMISSION_ENABLED=false` para el A/B.
 - **Observable:** `edge_admission_limit`, `edge_admission_rejected_total`, `admission` en
   `/v1/metrics/summary` y `/v1/edge/upstreams`, y una tarjeta en el panel (Métricas).
@@ -58,8 +62,26 @@ consenso sin una campaña completa de caos era un riesgo de corrección mayor qu
 
 ## Resultados medidos
 
-**Control de admisión — A/B definitivo (parámetros finales: inicial 200, máximo 250, recuperación
-rápida y por tiempo; edge recreado antes de cada lado; seat-lock ya con ≈ 500 MB por réplica, R-26).**
+**A/B definitivo — configuración entregada** (inicial 40, máximo 80, reglas de recuperación; edge
+recreado antes de cada lado; seat-lock con ≈ 500 MB por réplica por R-26, así que el host está más
+cargado que en las mediciones de la mañana):
+
+| Escalón | Sin control: aceptadas / errores / p95 / p99 | Con control: aceptadas / rechazadas 503 / errores / p95 / p99 |
+|---|---|---|
+| 50 RPS | 1001 / 0 / 245 / 323 ms | 1000 / 0 / 0 / 193 / 250 ms |
+| 100 RPS | 2001 / 0 / 254 / 289 ms | 1911 / 57 / 0 / 449 / 1138 ms |
+| 200 RPS | 1481 / **2032** / **2479** / 2895 ms | 2033 / 1649 / **0** / 473 / 811 ms |
+| 300 RPS | **1 / 33** (el resto descartado por k6: el sistema ya no respondía) | 2024 / 3519 / **0** / 457 / 880 ms |
+| Recuperación tras la carga | 3 s | 1 s |
+
+Lectura: con control de admisión **no hay ni un error en ningún escalón** y el sistema sigue
+atendiendo ≈ 100 reservas/s aunque lleguen 300; sin control colapsa ya a 200 RPS (2032 errores, p95
+2.5 s) y a 300 RPS prácticamente no atiende. El p95 de lo admitido (≈ 450–470 ms) queda por encima
+de RNF-02 (400 ms) en este estado del host: el límite protege la disponibilidad, no garantiza la
+latencia cuando la capacidad base ya está degradada (R-26). Invariantes 5/5 tras ambas curvas.
+
+**A/B con inicial 200 / máximo 250 (descartado; edge recreado antes de cada lado; seat-lock ya con
+≈ 500 MB por réplica, R-26).**
 
 | Escalón | Sin control: aceptadas / errores / p95 / p99 | Con control: aceptadas / rechazadas 503 / errores / p95 / p99 |
 |---|---|---|
@@ -69,15 +91,14 @@ rápida y por tiempo; edge recreado antes de cada lado; seat-lock ya con ≈ 500
 | 300 RPS | **260 / 2204** / 1223 / 1263 ms (1038 descartadas) | **2954** / 2919 / **14** / 657 / 1485 ms |
 | Recuperación tras la carga | **> 260 s sin volver a estar sano** | 0 s |
 
-Lectura honesta: los parámetros finales priorizan **tolerar ráfagas** (la demo y el simulador de
+Lectura: este ajuste priorizaba **tolerar ráfagas** (la demo y el simulador de
 competencia dependen de ello) sobre la latencia bajo sobrecarga **sostenida**. A 300 RPS sostenidos
 el p95 de lo admitido (657 ms) ya **no cumple RNF-02**; con los parámetros intermedios (máximo 80)
 sí lo cumplía (293–299 ms), pero rechazaba ráfagas sanas. Lo que se mantiene en las tres mediciones:
 **sin control de admisión el sistema colapsa y no se recupera solo; con control sigue sirviendo y se
-recupera al instante.** Ajuste pendiente: un límite que distinga ráfaga corta de sobrecarga sostenida
-(p. ej. cola acotada con timeout corto).
+recupera al instante.** Por eso se descartó (ver la decisión final arriba).
 
-**A/B intermedio (máximo 80, inicial 40; código previo a la recuperación por tiempo).**
+**A/B con máximo 80, inicial 40 (código previo a las reglas de recuperación).**
 
 | Escalón | Sin control: aceptadas / errores / p95 / p99 | Con control: aceptadas / rechazadas 503 / errores / p95 / p99 |
 |---|---|---|

@@ -58,7 +58,7 @@ Segunda iteración del ATAM: cada riesgo abierto se midió, se atacó y se volvi
 
 | Mejora | Resultado medido |
 |---|---|
-| **Control de admisión adaptativo** en el edge (R-23): AIMD guiado por latencia, 503 + `Retry-After` inmediato | 3 A/B a 300 RPS: sin control 103–4268 errores y dos veces sin recuperarse solo en > 4 min; con control 0–14 errores y recuperación inmediata. Tensión ráfaga/sostenida documentada (p95 293–657 ms según ajuste) |
+| **Control de admisión adaptativo** en el edge (R-23): AIMD guiado por latencia, 503 + `Retry-After` inmediato con la configuración entregada, **0 errores en todos los escalones** hasta 300 RPS y recuperación en ≈ 1 s; sin control, > 2000 errores ya a 200 RPS. Los clientes (demo y panel) reintentan el 503 con la misma Idempotency-Key |
 | **R-27 (nuevo, corregido): escritura ambigua del WAL de billing** | bajo sobrecarga billing quedaba bloqueado tras un failover; ahora realinea su log con lo persistido (2 tests que fallan sin el arreglo) |
 | **CH-11 — fallo gris del líder** (R-16) | 3/3 FAIL de disponibilidad (éxito 83.5–87.8 %, p95 ×8); el líder lento **no se reemplaza**; seguridad intacta. Riesgo abierto, ahora medido |
 | **R-26 (nuevo): log de seat-lock sin compactar** | tras ~300 000 entradas, ~1 GB por réplica y elecciones en cadena bajo carga. Mitigación operativa: backup + reinicio (runbook) |
