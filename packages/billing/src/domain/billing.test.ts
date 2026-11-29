@@ -210,6 +210,35 @@ describe('group commit (hallazgo F5)', () => {
   });
 });
 
+describe('escritura ambigua del WAL (R-27)', () => {
+  it('el pasivo guarda la entrada pero la llamada falla: se realinea y al promoverlo sigue cobrando', async () => {
+    const { p, s } = await boot();
+    await p.authorize('tx-a1', 1000);
+    // La BD del pasivo persiste el siguiente lote pero la respuesta no llega (timeout tras el commit).
+    pair.stores[2].ambiguousNextAppend = true;
+    await expect(p.authorize('tx-a2', 2000)).rejects.toMatchObject({ status: 503 });
+    // Sin el arreglo, la memoria del pasivo quedaba por detrás del disco.
+    expect(s.lastLsn()).toBe(pair.stores[2].entries.length);
+    // Failover: el pasivo promovido no choca con LSN ya existentes y conserva lo recibido.
+    await pair.kill(1);
+    await s.promote(2);
+    expect(s.ledger.byTxId('tx-a2')?.status).toBe('HELD');
+    const r = await s.authorize('tx-a3', 3000);
+    expect(r.auth.status).toBe('HELD');
+    expect(pair.stores[2].entries.map((e) => e.lsn)).toEqual(pair.stores[2].entries.map((_, i) => i + 1));
+  });
+
+  it('el primario guarda su lote pero la llamada falla: el reintento con el mismo txId es idempotente', async () => {
+    const { p } = await boot();
+    pair.stores[1].ambiguousNextAppend = true;
+    await expect(p.authorize('tx-b1', 1000)).rejects.toThrow('Query read timeout');
+    const retry = await p.authorize('tx-b1', 1000);
+    expect(retry.replay).toBe(true);
+    expect((await p.authorize('tx-b2', 500)).auth.status).toBe('HELD');
+    expect([...p.ledger.auths.values()].filter((a) => a.txId === 'tx-b1')).toHaveLength(1);
+  });
+});
+
 describe('failover y fencing por epoch (RF-BILL-02/03/08)', () => {
   it('promote exige epoch mayor; el nuevo primario tiene todo lo confirmado', async () => {
     const { p, s } = await boot();

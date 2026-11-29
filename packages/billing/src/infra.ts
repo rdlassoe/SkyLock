@@ -66,6 +66,16 @@ export class PgBillingStore implements BillingStore {
   async truncateFrom(lsn: number): Promise<void> {
     await this.pool.query('DELETE FROM replication_log WHERE lsn >= $1', [lsn]);
   }
+
+  async readFrom(from: number): Promise<WalEntry[]> {
+    const rows = (
+      await this.pool.query<{ lsn: string; epoch: number; entry: WalEntry['op'] }>(
+        'SELECT lsn, epoch, entry FROM replication_log WHERE lsn >= $1 ORDER BY lsn',
+        [from],
+      )
+    ).rows;
+    return rows.map((r) => ({ lsn: Number(r.lsn), epoch: r.epoch, op: r.entry }));
+  }
 }
 
 /** Replicación al peer por el proxy dirigido de Toxiproxy (bl-1-2 / bl-2-1). */

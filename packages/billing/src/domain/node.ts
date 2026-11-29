@@ -23,6 +23,8 @@ export interface BillingStore {
   saveState(state: NodeState): Promise<void>;
   append(entries: WalEntry[]): Promise<void>;
   truncateFrom(lsn: number): Promise<void>;
+  /** Entradas persistidas con `lsn >= from`, en orden (reconciliación tras una escritura ambigua). */
+  readFrom(from: number): Promise<WalEntry[]>;
 }
 
 export interface ReplicateMsg {
@@ -48,6 +50,8 @@ export interface PeerPort {
 export class MemoryBillingStore implements BillingStore {
   state: NodeState | null = null;
   entries: WalEntry[] = [];
+  /** Test: el próximo append se persiste pero la llamada falla (timeout tras el commit en la BD). */
+  ambiguousNextAppend = false;
   async load() {
     return { state: this.state ? { ...this.state } : null, entries: structuredClone(this.entries) };
   }
@@ -56,12 +60,20 @@ export class MemoryBillingStore implements BillingStore {
   }
   async append(entries: WalEntry[]) {
     for (const e of entries) {
+      if (e.lsn <= this.entries.length) throw new Error(`duplicate key: lsn ${e.lsn} already exists`);
       if (e.lsn !== this.entries.length + 1) throw new Error(`store gap at ${e.lsn}`);
       this.entries.push(structuredClone(e));
+    }
+    if (this.ambiguousNextAppend) {
+      this.ambiguousNextAppend = false;
+      throw new Error('Query read timeout');
     }
   }
   async truncateFrom(lsn: number) {
     this.entries = this.entries.filter((e) => e.lsn < lsn);
+  }
+  async readFrom(from: number) {
+    return structuredClone(this.entries.filter((e) => e.lsn >= from));
   }
 }
 
@@ -399,6 +411,7 @@ export class BillingNode {
   private async processBatch(batch: PendingWrite[]): Promise<PendingWrite[]> {
     try {
       this.requirePrimary();
+      await this.reconcileIfSuspect();
       // Entradas pendientes de un fallo previo: nunca se valida sobre un estado ambiguo.
       if (this.cfg.syncReplication && !this.solo && this.lastLsn() > this.commitLsn)
         await this.commitThrough(this.lastLsn());
@@ -432,8 +445,7 @@ export class BillingNode {
     }
     if (entries.length === 0) return deferred;
     try {
-      await this.store.append(entries);
-      this.log.push(...entries);
+      await this.appendWal(entries);
       await this.commitThrough(this.lastLsn());
     } catch (err) {
       for (const x of pending) x.p.reject(err);
@@ -552,6 +564,7 @@ export class BillingNode {
       if (msg.epoch > this.epoch || this.role === 'PRIMARY') {
         await this.becomePassive(msg.epoch, `replication from primary ${msg.fromNode} epoch ${msg.epoch}`);
       }
+      await this.reconcileIfSuspect();
       if (msg.prevLsn > this.lastLsn())
         return { ack: false, reason: 'LOG_MISMATCH', epoch: this.epoch, lastLsn: this.lastLsn() };
       if (msg.prevLsn > 0 && this.epochAt(msg.prevLsn) !== msg.prevEpoch) {
@@ -565,14 +578,45 @@ export class BillingNode {
         if (mine) await this.truncateFrom(e.lsn);
         if (e.lsn === this.lastLsn() + 1 + fresh.length) fresh.push(e);
       }
-      if (fresh.length > 0) {
-        await this.store.append(fresh);
-        this.log.push(...fresh);
-      }
+      if (fresh.length > 0) await this.appendWal(fresh);
       const newCommit = Math.min(msg.commitLsn, this.lastLsn());
       if (newCommit > this.commitLsn) this.commit(newCommit);
       return { ack: true, epoch: this.epoch, lastLsn: this.lastLsn() };
     });
+  }
+
+  /**
+   * R-27: un INSERT del WAL puede quedar guardado en Postgres aunque la llamada falle (p. ej. "Query
+   * read timeout" con la BD saturada). Si la memoria no se alinea con el disco, el nodo intenta luego
+   * escribir LSN que ya existen ⇒ clave duplicada en CADA escritura ⇒ billing bloqueado (observado
+   * tras un failover bajo sobrecarga). Tras un fallo se relee lo que realmente quedó persistido.
+   */
+  private tailSuspect = false;
+
+  private async appendWal(entries: WalEntry[]): Promise<void> {
+    try {
+      await this.store.append(entries);
+      this.log.push(...entries);
+    } catch (err) {
+      this.tailSuspect = true;
+      await this.reconcileIfSuspect().catch(() => undefined); // si también falla, se reintenta luego
+      throw err;
+    }
+  }
+
+  private async reconcileIfSuspect(): Promise<void> {
+    if (!this.tailSuspect) return;
+    const tail = await this.store.readFrom(this.lastLsn() + 1);
+    for (const e of tail) {
+      if (e.lsn !== this.lastLsn() + 1) throw new Error(`replication_log gap at ${this.lastLsn() + 1}`);
+      this.log.push(e);
+    }
+    this.tailSuspect = false;
+    if (tail.length > 0)
+      this.obs.warn('WAL reconciled with the store after an ambiguous append', {
+        recovered: tail.length,
+        lastLsn: this.lastLsn(),
+      });
   }
 
   private async truncateFrom(lsn: number): Promise<void> {
@@ -609,6 +653,8 @@ export class BillingNode {
       if (epoch <= this.epoch) {
         throw conflict('STALE_EPOCH', `Promotion epoch ${epoch} must be greater than current ${this.epoch}`);
       }
+      // Antes de confirmar "todo lo recibido", la memoria debe reflejar lo realmente persistido (R-27).
+      await this.reconcileIfSuspect();
       this.epoch = epoch;
       this.role = 'PRIMARY';
       // El antiguo primario quedó cercado por el epoch nuevo: se opera en solitario hasta que vuelva.
