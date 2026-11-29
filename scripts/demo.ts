@@ -236,12 +236,22 @@ async function main(): Promise<void> {
     15_000,
     50,
   );
-  const fo = (
-    await http<{ lastFailover: { totalMs: number; detectMs: number; promoteMs: number; aliasMs: number } | null }>(
-      'GET',
-      `${CHAOS}/v1/failover/state`,
-    )
-  ).json.lastFailover;
+  // El controller publica su informe al terminar de mover el alias, un instante DESPUÉS de que el
+  // nuevo primario ya responda: se espera el informe de ESTE failover (mismo epoch). Hallazgo de la
+  // CI (ejecución #3): sin esperar se leía el informe vacío y FAILOVER salía "n/d".
+  type FailoverReport = { totalMs: number; detectMs: number; promoteMs: number; aliasMs: number; epoch: number };
+  const fo = await waitFor(
+    'informe del failover en el controller',
+    async () => {
+      const r = await http<{ lastFailover: FailoverReport | null }>('GET', `${CHAOS}/v1/failover/state`);
+      const f = r.status === 200 ? r.json?.lastFailover : null;
+      return f && f.epoch >= np.epoch ? f : null;
+    },
+    10_000,
+    50,
+  )
+    .then((x) => x.value)
+    .catch(() => null);
   say(
     `6/7 Failover de billing: nodo ${np.id} PRIMARY con epoch ${np.epoch}; controller: detección ${fo?.detectMs} ms + promoción ${fo?.promoteMs} ms + alias ${fo?.aliasMs} ms = ${fo?.totalMs} ms`,
   );
