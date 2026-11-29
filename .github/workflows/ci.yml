@@ -55,6 +55,17 @@ jobs:
       - run: pnpm seed
       - run: pnpm demo
       - run: pnpm invariants
+      - name: Aserciones fallidas (como anotaciones visibles sin iniciar sesión)
+        if: failure()
+        run: |
+          for f in artifacts/demo/*.json artifacts/invariants/*.json; do
+            [ -f "$f" ] || continue
+            node -e '
+              const a = require(process.argv[1]);
+              for (const c of a.assertions ?? a.checks ?? [])
+                if (!c.pass) console.log(`::error title=${c.id}::${c.description ?? ""} → observado ${JSON.stringify(c.observed)} (esperado ${c.expected ?? ""})`);
+            ' "$(pwd)/$f"
+          done
       - name: Logs si algo falló
         if: failure()
         run: docker compose ps && docker compose logs --tail 80
