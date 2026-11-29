@@ -232,10 +232,10 @@ export const api = {
     call<PricingView>('GET', `/v1/events/${encodeURIComponent(eventId)}/pricing`, signal ? { signal } : {}),
   reservation: (txId: string) => call<ReservationDetail>('GET', `/v1/reservations/${txId}`),
   demoToken: () => call<{ token: string; sub: string }>('POST', '/v1/auth/demo-token'),
-  reserve: (token: string, eventId: string, seatIds: string[]) =>
+  reserve: (token: string, eventId: string, seatIds: string[], idempotencyKey: string = crypto.randomUUID()) =>
     call<{ transactionId: string; status: string; totalCents: number }>('POST', '/v1/reservations', {
       body: { eventId, seatIds },
-      headers: { authorization: `Bearer ${token}`, 'idempotency-key': crypto.randomUUID() },
+      headers: { authorization: `Bearer ${token}`, 'idempotency-key': idempotencyKey },
     }),
   scenarios: () => call<Scenario[]>('GET', '/v1/chaos/scenarios'),
   runChaos: (token: string, scenario: string) =>

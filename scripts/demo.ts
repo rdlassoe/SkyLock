@@ -11,6 +11,7 @@
  *      DEMO_PAUSE_MS=8000 para pausar entre actos al narrar en vivo.
  */
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Checkpoint, docker, dockerAsync, http, tryHttp, waitFor } from './lib/harness.js';
 import { seedEvent } from './lib/seed.js';
 
@@ -62,6 +63,47 @@ async function reserve(
     return { status: r.status, code: r.json.code ?? null, at: performance.now(), startedAt };
   } catch {
     return { status: 0, code: 'NETWORK', at: performance.now(), startedAt };
+  }
+}
+
+/**
+ * Cliente "bien educado" para la ráfaga: ante 503 BACKPRESSURE (control de admisión, R-23) o 504
+ * (resultado desconocido) reintenta tras `Retry-After` con la MISMA Idempotency-Key, hasta obtener una
+ * respuesta definitiva (201/409). Así se comporta un cliente real frente a un sistema que desprende
+ * carga, y la ráfaga entra escalonada en lugar de saturar booking (hallazgo de la CI, ejecución #5:
+ * sin reintentos, 183 × 504 con los 100 asientos vendidos).
+ */
+async function reserveUntilDefinitive(
+  eventId: string,
+  seat: string,
+  i: number,
+): Promise<{ status: number; code: string | null; at: number; startedAt: number; retries: number }> {
+  const startedAt = performance.now();
+  const key = randomUUID();
+  let retries = 0;
+  for (;;) {
+    let status = 0;
+    let code: string | null = 'NETWORK';
+    let retryAfterMs = 300;
+    try {
+      const r = await http<{ code?: string; retryAfterMs?: number | null }>(
+        'POST',
+        `${EDGE}/v1/reservations`,
+        { eventId, seatIds: [seat] },
+        { authorization: `Bearer ${await token(i)}`, 'idempotency-key': key },
+        10_000,
+      );
+      status = r.status;
+      code = r.json?.code ?? null;
+      retryAfterMs = r.json?.retryAfterMs ?? Number(r.headers.get('retry-after') ?? 0.3) * 1000;
+    } catch {
+      // red: se reintenta igual (misma clave ⇒ sin duplicados)
+    }
+    const transient = status === 0 || status === 503 || status === 504 || code === 'IDEMPOTENCY_IN_PROGRESS';
+    if (!transient || performance.now() - startedAt > 20_000)
+      return { status, code, at: performance.now(), startedAt, retries };
+    retries++;
+    await delay(Math.max(50, retryAfterMs) * (0.5 + Math.random()));
   }
 }
 
@@ -142,7 +184,10 @@ async function main(): Promise<void> {
   say('2/7 200 reservas concurrentes sobre 100 asientos (2 compradores por asiento)');
   for (let i = 0; i < 25; i++) await token(i * 8); // tokens antes de la ráfaga
   const tb = performance.now();
-  const burst = await Promise.all(Array.from({ length: 200 }, (_, i) => reserve(eventId, zoneA[i % 100] as string, i)));
+  const burst = await Promise.all(
+    Array.from({ length: 200 }, (_, i) => reserveUntilDefinitive(eventId, zoneA[i % 100] as string, i)),
+  );
+  const retried = burst.reduce((n, r) => n + r.retries, 0);
   const burstMs = Math.round(performance.now() - tb);
   const by: Record<string, number> = {};
   for (const r of burst)
@@ -161,7 +206,9 @@ async function main(): Promise<void> {
     20_000,
     200,
   );
-  console.log(`   ${burstMs} ms · respuestas ${JSON.stringify(by)}`);
+  console.log(
+    `   ${burstMs} ms · respuestas finales ${JSON.stringify(by)} · ${retried} reintentos tras 503/504 (misma Idempotency-Key)`,
+  );
   console.log(`   201 = ${won} · asientos SOLD en zona A = ${soldA} (capacidad 100)`);
   cp.evidence.burst = { ms: burstMs, statuses: by, won, soldA };
   cp.check(

@@ -43,6 +43,7 @@ interface SimResult {
   other: number;
   latencies: number[];
   winners: string[];
+  retries: number;
   startedAt: number;
   elapsedMs: number;
 }
@@ -180,6 +181,7 @@ export function SeatsView({ eventId, onTrace }: { eventId: string; onTrace: (txI
       other: 0,
       latencies: [],
       winners: [],
+      retries: 0,
       startedAt,
       elapsedMs: 0,
     };
@@ -187,13 +189,28 @@ export function SeatsView({ eventId, onTrace }: { eventId: string; onTrace: (txI
     const jobs = targets.flatMap((seat) =>
       tokens.map(async (tok) => {
         const t0 = performance.now();
+        // Cliente "bien educado": ante 503 (control de admisión) o 504 reintenta con la MISMA
+        // Idempotency-Key hasta una respuesta definitiva, como haría un cliente real (R-23).
+        const key = crypto.randomUUID();
         try {
-          await api.reserve(tok, eventId, [seat.seatId]);
-          state.won++;
-          state.winners.push(seat.seatId);
-        } catch (err) {
-          if (err instanceof ApiError && err.status === 409) state.conflict++;
-          else state.other++;
+          for (;;) {
+            try {
+              await api.reserve(tok, eventId, [seat.seatId], key);
+              state.won++;
+              state.winners.push(seat.seatId);
+              break;
+            } catch (err) {
+              const transient = err instanceof ApiError && (err.status === 503 || err.status === 504);
+              if (transient && performance.now() - t0 < 20_000) {
+                state.retries++;
+                await new Promise((r) => setTimeout(r, 150 + Math.random() * 300));
+                continue;
+              }
+              if (err instanceof ApiError && err.status === 409) state.conflict++;
+              else state.other++;
+              break;
+            }
+          }
         } finally {
           state.latencies.push(performance.now() - t0);
           state.done++;
@@ -499,6 +516,7 @@ export function SeatsView({ eventId, onTrace }: { eventId: string; onTrace: (txI
                 <span>p50 {Math.round(pct(sim.latencies, 50))} ms</span>
                 <span>p95 {Math.round(pct(sim.latencies, 95))} ms</span>
                 <span>{(sim.elapsedMs / 1000).toFixed(2)} s</span>
+                <span>{sim.retries} reintentos</span>
               </div>
               {!sim.running && (
                 <p
