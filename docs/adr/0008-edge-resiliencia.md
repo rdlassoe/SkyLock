@@ -98,3 +98,14 @@ El prompt pide 20/40 "por IP y por usuario". En el laboratorio **toda la carga s
 - Puntos de sensibilidad S-07/S-08/S-09 con números reales (ver tabla del §1).
 - **Evidencia:** `packages/edge-proxy/src/domain/edge.test.ts` (simulación de RNF-08 con 2000
   peticiones y ambos budgets) y `artifacts/f6/`.
+
+## Revisión (2026-11-30): sondas prioritarias para circuitos abiertos
+
+Al preparar la exposición, el panel mostraba el circuito de `pricing-3` **abierto indefinidamente**
+aunque el nodo estaba sano. Causa: el balanceador p2c elige el nodo con menor EWMA de latencia; la
+EWMA de `pricing-3` quedó congelada en ≈ 2 s tras CH-03 (latencia inyectada), así que perdía siempre
+el sorteo, nunca recibía la petición que debía servir de sonda y el circuito no pasaba a
+`half_open`. Corrección (`forwarder.ts`): un nodo con el circuito abierto y el tiempo de espera
+cumplido recibe la siguiente petición como sonda, y una sonda exitosa reinicia su EWMA. Test que
+falla sin el arreglo. Verificado: F6 PASS (96.3 %, 1.35×); CH-03, CH-04, CH-09 PASS; CH-06 6/7 PASS
+tras el cambio frente a 14/15 antes (fallos ocasionales de tasa similar, justo tras F6).

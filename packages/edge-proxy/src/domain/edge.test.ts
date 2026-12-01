@@ -272,6 +272,31 @@ describe('circuit breaker (RF-EDGE-04)', () => {
     ]);
   });
 
+  it('un nodo sano con circuito abierto y EWMA alta recibe la sonda y su circuito se cierra', async () => {
+    const clock = new FakeClock();
+    const fw = new Forwarder(cfg(), clock, seededRng(7));
+    fw.addGroup('g', { '1': 'a', '2': 'b', '3': 'c' });
+    const slow = fw.nodes('g')[2] as UpstreamNode;
+    slow.ewmaMs = 2000; // latencia del experimento que abrió el circuito
+    for (let i = 0; i < 25; i++) slow.circuit.onFailure();
+    expect(slow.circuit.state).toBe('open');
+    await clock.advance(5000); // vence el tiempo de circuito abierto
+    const hits: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      await fw.forward({
+        group: 'g',
+        route: 'r',
+        idempotent: true,
+        deadlineMs: 900,
+        maxAttemptMs: 900,
+        invoke: async (n) => (hits.push(n.id), ok),
+      });
+    }
+    expect(hits[0]).toBe('3'); // la primera petición es la sonda
+    expect(slow.circuit.state).toBe('closed');
+    expect(slow.ewmaMs).toBeLessThan(100);
+  });
+
   it('con todos los circuitos abiertos: 503 CIRCUIT_OPEN sin tocar el upstream', async () => {
     const clock = new FakeClock();
     const fw = new Forwarder(cfg(), clock, seededRng(4));

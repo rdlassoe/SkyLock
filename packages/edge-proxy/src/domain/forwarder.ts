@@ -158,7 +158,12 @@ export class Forwarder {
     for (let attempt = 0; attempt < this.cfg.maxAttempts; attempt++) {
       let pool = this.candidates(req.group, tried);
       if (pool.length === 0) pool = this.candidates(req.group, new Set()); // grupo de un solo nodo: reintenta el mismo
-      const node = this.balancer.pick(pool);
+      // Sonda prioritaria: un nodo con el circuito abierto y el tiempo de espera cumplido recibe la
+      // siguiente petición. Si se dejara al balanceador, su EWMA (congelada en el valor del fallo, p. ej.
+      // 2 s tras CH-03) le haría perder siempre el sorteo p2c y el circuito no se cerraría NUNCA aunque
+      // el nodo estuviera sano (hallazgo al preparar la exposición: pricing-3 abierto indefinidamente).
+      const probe = pool.find((n) => n.circuit.state === 'open');
+      const node = probe ?? this.balancer.pick(pool);
       if (!node) {
         if (last) break;
         throw new ProblemError({
@@ -196,6 +201,8 @@ export class Forwarder {
         node.ewmaMs = node.ewmaMs * 0.8 + dt * 0.2;
       }
       if (failure === null) {
+        // Una sonda exitosa cierra el circuito: la latencia del fallo deja de contar.
+        if (node.circuit.state === 'half_open') node.ewmaMs = this.clock.monotonicMs() - t0;
         node.circuit.onSuccess();
         this.obs.attempt(req.group, node.id, 'ok');
         return { response: (last as { response: UpstreamResponse }).response, attempts, node: node.id };
